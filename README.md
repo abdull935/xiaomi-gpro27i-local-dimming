@@ -80,6 +80,12 @@ XiaomiDimmingCli.exe off             # Switch to Off
 | **Intel GPUs** | **Not supported** | Monitors connected directly to Intel integrated or discrete graphics outputs are **not supported**. |
 | **OS** | **Windows 10 / 11 (64-bit)** | Uses built-in .NET Framework 4.8 — zero extra runtimes required |
 
+> **On another firmware (`1.0.0.6`, `1.0.0.8`+) or an NVIDIA GPU?**
+> Run the 100% read-only probe command and paste the output into a [Firmware / NVIDIA Probe Issue](../../issues/new?template=firmware-or-nvidia-probe.yml) so we can verify compatibility and add your firmware fingerprint:
+> ```powershell
+> .\XiaomiDimmingCli.exe probe
+> ```
+
 ---
 
 ## Security & Anti-Cheat Safety

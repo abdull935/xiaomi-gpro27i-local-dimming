@@ -1,0 +1,46 @@
+name: Firmware or NVIDIA Probe Report
+description: Share read-only XiaomiDimmingCli.exe probe output for another firmware version (1.0.0.6, 1.0.0.8+) or an NVIDIA GPU
+title: "[Probe] "
+labels: ["hardware-probe"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping expand compatibility! `XiaomiDimmingCli.exe probe` is **100% read-only** and never writes to your monitor.
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU Model & Driver Version
+      placeholder: "e.g., NVIDIA RTX 4080 (566.36) or AMD RX 7800 XT (25.x)"
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Video Cable / Connection
+      options:
+        - DisplayPort
+        - HDMI
+        - Both tested
+    validations:
+      required: true
+  - type: input
+    id: osd_fw
+    attributes:
+      label: Firmware Version Shown in Monitor OSD
+      placeholder: "e.g., V1.0.06, V1.0.07, V1.0.08"
+    validations:
+      required: true
+  - type: textarea
+    id: probe_output
+    attributes:
+      label: Output of `XiaomiDimmingCli.exe probe`
+      description: Paste the full output from running `.\XiaomiDimmingCli.exe probe` in PowerShell or cmd.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional Notes (Optional)
+      description: Did `status` or toggling work? Any errors or unusual OSD behavior?
