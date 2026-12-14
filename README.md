@@ -14,12 +14,13 @@ This tool uses the monitor's MediaTek/MStar `CMD 0xCC` Table #1 DDC/CI scaler re
 
 ## Features
 
-- **100% Silent System Tray Utility (`XiaomiDimming.exe`)** — Lives quietly in your system tray. Never opens a window on boot, never steals focus from fullscreen games, and keeps routine toast notifications **off by default** (only safety aborts surface a one-time warning balloon).
-- **AltGr-Safe Global Hotkey** — Default `Ctrl + Alt + F11` (customizable to `Ctrl+Alt+F9`, `Alt+F12`, `Ctrl+Shift+L`, `Ctrl+Alt+L`, `Ctrl+Alt+D`, or `Disabled`).
+- **100% Silent, Compact Tray Utility (`XiaomiDimming.exe`)** — Lives quietly in your system tray with a sleek 8-row Windows 11 rounded-corner menu (settings tucked cleanly under **Settings ▸**). Never opens a window on boot, never steals focus from fullscreen games, and keeps routine toast notifications **off by default**.
+- **~3× Faster Switching (~0.5–0.6 s)** — Pre-warms the read-only firmware gate silently on launch/wake so even your **very first toggle** takes ~0.5 s (~0.25 s visual switch), verified via bound readback on every register.
+- **Custom Global Hotkey Recorder** — Default `Ctrl + Alt + F11`, plus presets **and** a live **Settings ▸ Global Hotkey ▸ Custom...** recorder supporting any `Ctrl/Alt/Shift + key` or `F1–F24` combo with real-time Windows conflict detection.
 - **Configurable Left-Click + Debounce** — Single left-click toggles **Off ↔ High** (or **Off ↔ Medium**), or can be switched to **Open Menu**; includes a 400 ms double-click debounce.
-- **All 4 Hardware Modes + Opt-In Enforce Mode** — Right-click to select **High, Medium, Low, or Off**, change your **Toggle Target**, switch **Dark / Light Theme**, or enable **Enforce Chosen Mode (after wake/HDR)** to re-apply your chosen mode once after wake, display change, or monitor reconnect.
+- **All 4 Hardware Modes + Smart Enforce Mode** — Right-click to pick **High, Medium, Low, or Off**, or enable **Settings ▸ Enforce Chosen Mode** to automatically remember and re-apply your last chosen mode once after **PC boot**, **monitor idle standby wake**, **PC sleep/wake**, **Windows unlock (`Win + L`)**, or **HDR / display changes** (zero background polling).
 - **Built-In CLI Commands** — Supports `probe`, `status`, `toggle`, `high`, `medium`, `low`, `off`, and `--json` from PowerShell for scripts, Stream Deck, and AutoHotkey.
-- **Diagnostics & Rolling Log** — Logs every operation, retry metric, and error to `%AppData%\XiaomiDimming\log.txt` (256 KB rolling + `.old`), with a 1-click **Copy Diagnostics** button in the tray menu.
+- **Diagnostics & Rolling Log** — Logs every operation, retry metric, and error to `%AppData%\XiaomiDimming\log.txt` (256 KB rolling + `.old`), with a 1-click **Settings ▸ Copy Diagnostics** button.
 - **Zero EEPROM Wear** — Talks exclusively to volatile hardware scaler registers (`SC2E`), never touches flash/EEPROM, never locks the OSD, and never resets Brightness.
 
 ---
@@ -33,11 +34,11 @@ This tool uses the monitor's MediaTek/MStar `CMD 0xCC` Table #1 DDC/CI scaler re
    - **Blue sunburst** = Communicating with monitor
    - **Red icon** = Error (hover or right-click to see the exact reason, or click **Copy Diagnostics**)
 3. Press **`Ctrl + Alt + F11`** (or **left-click** the tray icon) to toggle **Off ↔ High**.
-4. Right-click the tray icon to choose **High / Medium / Low / Off**, configure **Toggle Target**, **Global Hotkey**, **Left-Click Action**, **Enforce Chosen Mode**, **Dark / Light Theme**, **Start with Windows**, or **Copy Diagnostics**.
+4. Right-click the tray icon to choose **High / Medium / Low / Off**, or open **Settings ▸** to configure **Toggle Target**, **Global Hotkey** (presets or **Custom...**), **Left-Click Action**, **Enforce Chosen Mode**, **Dark / Light Theme**, **Start with Windows**, or **Copy Diagnostics**.
 
 > **Known firmware limitations:**
 > - **OSD menu text:** Because this utility writes volatile hardware registers directly (avoiding EEPROM wear), the monitor's on-screen menu text continues to show whatever power-on default was saved in the OSD while the Mini LED backlight switches in hardware. The tray icon refreshes automatically when opened (>5 s stale) and reflects the live hardware state.
-> - **Firmware resets:** Power cycling the monitor, switching video inputs, or toggling Windows HDR (`Win + Alt + B`) may cause the monitor firmware to revert Local Dimming back to its saved OSD/HDR default. Enable **Enforce Chosen Mode** in the tray menu if you want the app to re-apply your chosen mode once after wake or display-change events.
+> - **Firmware resets:** Restarting your PC, waking the monitor from idle standby, switching video inputs, or toggling Windows HDR (`Win + Alt + B`) may cause the monitor firmware to revert Local Dimming back to its saved OSD default. Enable **Settings ▸ Enforce Chosen Mode** (alongside **Start with Windows**) so the app automatically re-applies your last chosen mode once after boot, monitor wake, unlock, or HDR changes.
 
 ---
 
@@ -94,7 +95,7 @@ This utility was **self-reviewed** (not externally audited); see **[SECURITY.md]
 
 - **Pure user-mode .NET 4.8 x64 binary** — zero kernel drivers (no `WinRing0.sys`), zero process memory access/injection, zero `SetWindowsHookEx` hooks, zero screen overlays, zero network traffic.
 - **Anti-DLL Hijacking** — loads `atiadlxx.dll` and `nvapi64.dll` strictly from `C:\Windows\System32` via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
-- **Transparent source** — dependency-free C# source in [`src/`](src/) with 18 automated simulated-monitor safety tests in [`tests/`](tests/).
+- **Transparent source** — dependency-free C# source in [`src/`](src/) with 19 automated simulated-monitor safety tests in [`tests/`](tests/).
 
 > **Windows SmartScreen note:** Because this is a free, open-source, unsigned binary (no EV code-signing certificate), Windows Defender SmartScreen may warn on first download. You can inspect [`src/`](src/) and build locally.
 >

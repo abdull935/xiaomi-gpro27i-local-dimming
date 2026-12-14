@@ -655,6 +655,8 @@ namespace XiaomiDimming
         private readonly bool allowUnknownFirmware;
         private readonly Action<int> sleep;
         private FirmwareGateResult cachedGate;
+        private readonly bool[] hasConfirmedPreserved = new bool[7];
+        private readonly byte[] confirmedPreservedBits = new byte[7];
 
         public DimmingEngine(
             IBufferPrimer primer,
@@ -799,14 +801,13 @@ namespace XiaomiDimming
                 DdcCommandPolicy.CheckPayload(req);
                 if (s.WriteDdcPayload(req))
                 {
-                    sleep(attempt < 4 ? 22 : 35);
+                    sleep(attempt < 4 ? 8 : (attempt < 8 ? 16 : 30));
                     Array.Clear(recv, 0, recv.Length);
                     if (s.ReadDdcRaw(recv))
                     {
                         if (DdcFrames.IsValidRegReply(recv))
                         {
                             val = recv[2];
-                            sleep(15);
                             return true;
                         }
                         // Non-6E-81 bytes returned (dropped write on PointerNotReset or VCP-shaped frame on ReplayLastReply):
@@ -823,7 +824,7 @@ namespace XiaomiDimming
                 }
 
                 stats.ReadRetries++;
-                sleep(15);
+                sleep(attempt < 4 ? 4 : 12);
             }
             return false;
         }
@@ -841,17 +842,17 @@ namespace XiaomiDimming
                 {
                     primer.NotifyTransportFault();
                     stats.WriteRetries++;
-                    sleep(15);
+                    sleep(attempt < 4 ? 4 : 12);
                     continue;
                 }
 
-                sleep(attempt < 4 ? 22 : 35);
+                sleep(attempt < 4 ? 8 : (attempt < 8 ? 16 : 30));
                 byte readBack;
                 if (TryReadRegBound(s, addr, deadline, stats, out readBack) && readBack == newVal)
                     return true;
 
                 stats.WriteRetries++;
-                sleep(15);
+                sleep(attempt < 4 ? 4 : 12);
             }
             return false;
         }
@@ -1074,6 +1075,47 @@ namespace XiaomiDimming
             return snap;
         }
 
+        public DimmingSnapshot WarmStatus(IDdcSession s, Deadline deadline, OpStats stats)
+        {
+            // Strictly read-only warm-up: verifies & caches firmware gate + masked-register
+            // preserved bits silently on startup/wake so the user's very first toggle is fast.
+            if (cachedGate == null || !cachedGate.Passed)
+            {
+                FirmwareGateResult gate = EvaluateFirmwareGate(s, deadline, stats);
+                if (gate.Passed)
+                    cachedGate = gate;
+            }
+
+            DimmingSnapshot snap = ReadSnapshot(s, deadline, stats);
+
+            if (!deadline.Expired)
+            {
+                uint[] maskedAddrs = new uint[]
+                {
+                    DdcCommandPolicy.REG_ENABLE,
+                    DdcCommandPolicy.REG_GAIN_LO,
+                    DdcCommandPolicy.REG_PARAM2
+                };
+                int[] maskedIdx = new int[] { 1, 2, 4 };
+                byte[] preVals = new byte[] { snap.R8C, snap.R78, snap.R3E };
+                byte[] masks = new byte[] { 0xBF, 0x0F, 0xF0 };
+
+                for (int k = 0; k < maskedIdx.Length && !deadline.Expired; k++)
+                {
+                    int idx = maskedIdx[k];
+                    if (hasConfirmedPreserved[idx]) continue;
+                    byte confirmed;
+                    if (TryReadRegConsensus(s, maskedAddrs[k], preVals[k], deadline, stats, out confirmed))
+                    {
+                        hasConfirmedPreserved[idx] = true;
+                        confirmedPreservedBits[idx] = (byte)(confirmed & masks[k]);
+                    }
+                }
+            }
+
+            return snap;
+        }
+
         public DimmingSnapshot SetMode(IDdcSession s, DimmingState target, Deadline deadline, OpStats stats)
         {
             return SetModeInternal(s, target, null, deadline, stats);
@@ -1145,19 +1187,28 @@ namespace XiaomiDimming
             };
 
             // 2b. VSync ISR bank-race consensus guard for every masked RMW register we plan to write:
-            //     Confirm pre-read value via 2 agreeing bound reads BEFORE computing final masked byte
-            //     so a 1-in-1,400 MT9800 ReadRegByte ISR bank switch can never corrupt unrelated bits.
+            //     Confirm pre-read preserved bits via 2 agreeing bound reads BEFORE writing so a
+            //     1-in-1,400 MT9800 ReadRegByte ISR bank switch can never corrupt unrelated bits.
+            //     If preserved bits already match an earlier confirmed read in this session, that
+            //     time-separated agreement already proves no transient ISR glitch occurred.
             int[] maskedIndices = new int[] { 1, 2, 3, 4 };
+            byte[] preservedMasks = new byte[] { 0xBF, 0x0F, 0xFE, 0xF0 };
             for (int k = 0; k < maskedIndices.Length; k++)
             {
                 int idx = maskedIndices[k];
                 if (preVals[idx] == tgtVals[idx]) continue;
+
+                byte curPreserved = (byte)(preVals[idx] & preservedMasks[k]);
+                if (hasConfirmedPreserved[idx] && confirmedPreservedBits[idx] == curPreserved)
+                    continue;
 
                 byte confirmed;
                 if (!TryReadRegConsensus(s, addrs[idx], preVals[idx], deadline, stats, out confirmed))
                     throw new DdcTimeoutException(string.Format("Timed out confirming masked pre-read consensus for 0x{0:X8}.", addrs[idx]));
 
                 preVals[idx] = confirmed;
+                hasConfirmedPreserved[idx] = true;
+                confirmedPreservedBits[idx] = (byte)(confirmed & preservedMasks[k]);
                 if (idx == 1) tgtVals[1] = enable ? (byte)(confirmed | 0x40) : (byte)(confirmed & 0xBF);
                 else if (idx == 2) tgtVals[2] = (byte)((confirmed & 0x0F) | gainNibble);
                 else if (idx == 3) tgtVals[3] = (byte)(confirmed & 0xFE);
@@ -1165,52 +1216,72 @@ namespace XiaomiDimming
             }
 
             // Pre-validate every intended write against DdcCommandPolicy BEFORE touching hardware
+            var changedIndices = new List<int>();
+            var writeReqs = new byte[7][];
             for (int i = 0; i < addrs.Length; i++)
             {
                 if (preVals[i] != tgtVals[i])
+                {
                     DdcCommandPolicy.CheckWrite(addrs[i], tgtVals[i], preVals[i]);
+                    writeReqs[i] = DdcFrames.BuildRegWritePayload(addrs[i], tgtVals[i]);
+                    DdcCommandPolicy.CheckPayload(writeReqs[i]);
+                    changedIndices.Add(i);
+                }
             }
 
-            // 3. Apply changed registers transactionally, tracking verified values
+            // 3. Apply changed registers: send pre-validated burst first so hardware switches rapidly,
+            //    then bound-read-verify every changed register and retry any dropped writes.
             byte[] verifiedVals = new byte[7];
             Array.Copy(preVals, verifiedVals, 7);
-            var modifiedIndices = new List<int>();
+            var attemptedIndices = new List<int>();
 
-            for (int i = 0; i < addrs.Length; i++)
+            for (int c = 0; c < changedIndices.Count && !deadline.Expired; c++)
             {
-                if (preVals[i] == tgtVals[i]) continue;
+                int idx = changedIndices[c];
+                attemptedIndices.Add(idx);
+                if (!s.WriteDdcPayload(writeReqs[idx]))
+                {
+                    primer.NotifyTransportFault();
+                    stats.WriteRetries++;
+                }
+                sleep(8);
+            }
 
-                if (!TryWriteRegVerified(s, addrs[i], tgtVals[i], preVals[i], deadline, stats))
+            for (int c = 0; c < changedIndices.Count; c++)
+            {
+                int i = changedIndices[c];
+                byte readBack;
+                bool ok = !deadline.Expired &&
+                          TryReadRegBound(s, addrs[i], deadline, stats, out readBack) &&
+                          readBack == tgtVals[i];
+
+                if (!ok && !deadline.Expired)
+                {
+                    stats.WriteRetries++;
+                    ok = TryWriteRegVerified(s, addrs[i], tgtVals[i], preVals[i], deadline, stats);
+                }
+
+                if (!ok)
                 {
                     // 4. Best-effort rollback within a dedicated rollback deadline:
-                    //    First restore confirmed-modified registers (in reverse order), then check if
-                    //    the failing register actually landed on hardware before attempting to restore it.
+                    //    Restore every attempted register (reverse order) back to preVals[idx].
                     var rbDeadline = new Deadline(RollbackBudgetMs);
-                    for (int m = modifiedIndices.Count - 1; m >= 0 && !rbDeadline.Expired; m--)
+                    for (int m = attemptedIndices.Count - 1; m >= 0 && !rbDeadline.Expired; m--)
                     {
-                        int idx = modifiedIndices[m];
+                        int idx = attemptedIndices[m];
                         int sliceMs = Math.Max(15, rbDeadline.RemainingMs / (m + 1));
                         var regRbDeadline = new Deadline(sliceMs);
                         try
                         {
-                            TryWriteRegVerified(s, addrs[idx], preVals[idx], tgtVals[idx], regRbDeadline, stats);
+                            byte curVal;
+                            if (TryReadRegBound(s, addrs[idx], regRbDeadline, stats, out curVal) && curVal != preVals[idx])
+                            {
+                                TryWriteRegVerified(s, addrs[idx], preVals[idx], curVal, regRbDeadline, stats);
+                            }
                         }
                         catch (PolicyViolationException)
                         {
                             // Should never happen when restoring exact pre-read value
-                        }
-                    }
-
-                    if (!rbDeadline.Expired)
-                    {
-                        byte failedCur;
-                        if (TryReadRegBound(s, addrs[i], rbDeadline, stats, out failedCur) && failedCur != preVals[i])
-                        {
-                            try
-                            {
-                                TryWriteRegVerified(s, addrs[i], preVals[i], failedCur, rbDeadline, stats);
-                            }
-                            catch (PolicyViolationException) { }
                         }
                     }
 
@@ -1240,7 +1311,6 @@ namespace XiaomiDimming
                 }
 
                 verifiedVals[i] = tgtVals[i];
-                modifiedIndices.Add(i);
             }
 
             // Return strictly verified/measured values (never unverified targets)
@@ -1447,6 +1517,12 @@ namespace XiaomiDimming
                 (s, eng, dl, st) => eng.ReadSnapshot(s, dl, st));
         }
 
+        public OperationResult WarmStatus()
+        {
+            return Execute("warm-status", DimmingEngine.DefaultSetDeadlineMs,
+                (s, eng, dl, st) => eng.WarmStatus(s, dl, st));
+        }
+
         public OperationResult SetMode(DimmingState mode)
         {
             return Execute("set:" + mode, DimmingEngine.DefaultSetDeadlineMs,
@@ -1542,6 +1618,7 @@ namespace XiaomiDimming
         }
 
         public static OperationResult GetStatusResult() { return Manager.GetStatus(); }
+        public static OperationResult WarmStatusResult() { return Manager.WarmStatus(); }
         public static OperationResult SetModeResult(DimmingState mode) { return Manager.SetMode(mode); }
         public static OperationResult ToggleResult(DimmingState onTarget) { return Manager.Toggle(onTarget); }
         public static OperationResult ProbeResult() { return Manager.ProbeReadOnly(); }

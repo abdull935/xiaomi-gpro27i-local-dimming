@@ -523,9 +523,9 @@ namespace XiaomiDimming
     /// </summary>
     internal sealed class VcpBufferPrimer : IBufferPrimer
     {
-        public const int VcpReplyDelayMs = 30;
-        public const int PostReplyGapMs = 15;
-        public const int RetryBackoffMs = 15;
+        public const int VcpReplyDelayMs = 25;
+        public const int PostReplyGapMs = 5;
+        public const int RetryBackoffMs = 10;
 
         public string Name { get { return "AlwaysVcp0x10"; } }
 
@@ -577,7 +577,7 @@ namespace XiaomiDimming
     /// </summary>
     internal sealed class AdaptiveProbeOrPrimeBufferPrimer : IBufferPrimer
     {
-        private const int MaxFastReadsBetweenHardPrimes = 16;
+        private const int MaxFastReadsBetweenHardPrimes = 64;
 
         private bool needHardPrime = true;
         private bool replayModeDetected = false;

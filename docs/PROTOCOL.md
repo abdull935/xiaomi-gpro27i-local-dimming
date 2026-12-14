@@ -54,10 +54,12 @@ Because `CMD 0xCC 0xA8` replies (`6E 81 VAL CHK`) do not echo the requested regi
 `DimmingEngine.TryReadRegBound` eliminates this via `IBufferPrimer`:
 1. **`VcpBufferPrimer` (`AlwaysVcp0x10`):** Sends VCP Get `01 10` (`6E 88 02 00 10 ...`, length `0x88`) before every register read so offset 0 never holds a `6E 81` reply.
 2. **`AdaptiveProbeOrPrimeBufferPrimer` (default):**
-   - Hard-primes with VCP `01 10` on session start, after any transport fault, and every 16 reads.
+   - Hard-primes with VCP `01 10` on session start, after any transport fault, and every 64 reads.
    - Before each `CC A8`, issues a fast (~2 ms) 8-byte probe read:
-     - On real AMD DP 180Hz hardware (where reading advances the TX FIFO linearly into non-`6E 81` SRAM bytes such as `E6 D2 D0 A4`), the probe proves offset 0 is not sitting at the read head without waiting 45 ms per register.
+     - On real AMD DP 180Hz hardware (where reading advances the TX FIFO linearly into non-`6E 81` SRAM bytes such as `E6 D2 D0 A4`), the probe proves offset 0 is not sitting at the read head without waiting 30+ ms per register.
      - If the probe fails **or** returns any `6E 81` frame (e.g., an unconsumed reply or a `ReplayLastReply`-style driver), it immediately hard-primes with VCP `01 10` and latches `AlwaysVcp0x10` mode for the rest of the session.
+3. **Adaptive reply timing & burst write verification:** `TryReadRegBound` uses an adaptive delay ramp (`8 ms -> 16 ms -> 30 ms` on retries) matched to the `MT9800` 180Hz reply latency while still accommodating slower HDMI/NVIDIA links. `SetModeInternal` pre-validates all changed registers against `DdcCommandPolicy`, sends a rapid `8 ms`-spaced burst so hardware transitions quickly, and then bound-reads and verifies every changed register (retrying any dropped DP AUX write and rolling back transactionally on timeout).
+4. **Read-only startup warm-up (`WarmStatus`):** Silently evaluates and caches the firmware gate and masked-register preserved bits on tray startup/wake (0 writes) so the user's first toggle runs at full cached speed (~0.5–0.6 s).
 
 ---
 

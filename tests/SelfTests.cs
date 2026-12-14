@@ -870,9 +870,51 @@ namespace XiaomiDimming
                     fakeC.Regs[DdcCommandPolicy.REG_GAIN_LO]));
         }
 
+        // =====================================================================
+        // Test 19: WarmStatus Read-Only Pre-Warming & Burst-Write Verification
+        // =====================================================================
+        private static void TestWarmStatusAndBurstWrite()
+        {
+            var fake = new FakeMonitor(1901)
+            {
+                WriteDropRate = 0.30,
+                StaleMode = FakeStaleMode.ReplayLastReply
+            };
+            var eng = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep);
+
+            // WarmStatus must be strictly read-only (0 writes) and cache a passed firmware gate
+            var warmSnap = eng.WarmStatus(fake, new Deadline(5000), new OpStats());
+            Assert(warmSnap.State == DimmingState.Off, "WarmStatus should read Off");
+            Assert(fake.RegWriteAttempts == 0, "WarmStatus MUST perform 0 hardware writes, did " + fake.RegWriteAttempts);
+            Assert(eng.CachedGate != null && eng.CachedGate.Passed, "WarmStatus must cache passed firmware gate");
+
+            // First Toggle after WarmStatus must succeed with 30% packet drops and exact target registers
+            var st1 = new OpStats();
+            var t1 = eng.Toggle(fake, DimmingState.High, new Deadline(5000), st1);
+            Assert(t1.State == DimmingState.High, "First toggle after WarmStatus failed");
+            Assert(fake.Regs[DdcCommandPolicy.REG_STRENGTH] == 0xFF &&
+                   fake.Regs[DdcCommandPolicy.REG_ENABLE] == 0x40 &&
+                   fake.Regs[DdcCommandPolicy.REG_GAIN_LO] == 0xF3 &&
+                   fake.Regs[DdcCommandPolicy.REG_PARAM2] == 0x88 &&
+                   fake.Regs[DdcCommandPolicy.REG_FLOOR1] == 0x00 &&
+                   fake.Regs[DdcCommandPolicy.REG_FLOOR2] == 0x00,
+                "Burst write did not leave exact High register state");
+
+            // Even after preserved bits are cached in session, a one-shot ISR glitch on a masked
+            // register (corrupting preserved nibble) must still trigger consensus re-read and NOT corrupt hardware
+            fake.WriteDropRate = 0.0;
+            fake.OneShotReadGlitchAddr = DdcCommandPolicy.REG_GAIN_LO;
+            fake.OneShotReadGlitchVal = 0xFA; // corrupted preserved low nibble 0xA vs cached 0x3
+            var t2 = eng.SetMode(fake, DimmingState.Off, new Deadline(5000), new OpStats());
+            Assert(t2.State == DimmingState.Off, "SetMode(Off) failed after cached-session ISR glitch");
+            Assert(fake.Regs[DdcCommandPolicy.REG_GAIN_LO] == 0x03,
+                string.Format("CRITICAL: Cached consensus missed ISR glitch! Expected 0x03, got 0x{0:X2}",
+                    fake.Regs[DdcCommandPolicy.REG_GAIN_LO]));
+        }
+
         private static int Main()
         {
-            Console.WriteLine("=== Xiaomi G Pro 27i SelfTests (All Phases + ISR Guard) ===");
+            Console.WriteLine("=== Xiaomi G Pro 27i SelfTests (All Phases + ISR Guard + v1.2) ===");
             RunTest("1. Verified Wire Frame & Checksum Vectors (§1.1)", TestFrameVectors);
             RunTest("2. DdcCommandPolicy Allowlist & Write Mask Enforcement (§1.2/1.3)", TestCommandPolicy);
             RunTest("3. H1 Regression: Old Unbound Fails vs 100k Bound Reads = 0 Stale (§3.1)", TestH1Regression);
@@ -891,6 +933,7 @@ namespace XiaomiDimming
             RunTest("16. CLI Exit Codes (0,2,3,4,5,6) & Probe / --json Output", TestCliExitCodesAndProbeJson);
             RunTest("17. AppSettings AltGr-Safe Defaults & Config Persistence", TestAppSettingsRoundTrip);
             RunTest("18. MT9800 180Hz VSync ISR Bank-Race Consensus Guard", TestVsyncIsrBankRaceGuard);
+            RunTest("19. WarmStatus Read-Only Pre-Warming & Burst-Write Safety", TestWarmStatusAndBurstWrite);
 
             Console.WriteLine("------------------------------------------------------------");
             Console.WriteLine("Result: {0} passed, {1} failed", passed, failed);

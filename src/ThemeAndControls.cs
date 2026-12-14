@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
@@ -149,6 +150,38 @@ namespace XiaomiDimming
         }
     }
 
+    internal static class NativeDwm
+    {
+        private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        private const int DWMWCP_ROUND = 2;
+
+        [DllImport("dwmapi.dll", PreserveSig = true)]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        public static void ApplyRoundedCorners(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int val = DWMWCP_ROUND;
+                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref val, sizeof(int));
+            }
+            catch { }
+        }
+
+        public static void ApplyDarkTitleBar(IntPtr hwnd, bool dark)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int val = dark ? 1 : 0;
+                DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref val, sizeof(int));
+            }
+            catch { }
+        }
+    }
+
     internal sealed class ThemedMenuRenderer : ToolStripProfessionalRenderer
     {
         private readonly ThemePalette palette;
@@ -157,7 +190,7 @@ namespace XiaomiDimming
             : base(new ThemedColorTable(palette))
         {
             this.palette = palette;
-            RoundedEdges = true;
+            RoundedEdges = false;
         }
 
         protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
@@ -175,7 +208,7 @@ namespace XiaomiDimming
 
         protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
         {
-            var rect = new RectangleF(4, 1, e.Item.Width - 8, e.Item.Height - 2);
+            var rect = new RectangleF(4, 1, Math.Max(4, e.Item.Width - 8), Math.Max(4, e.Item.Height - 2));
             if (e.Item.Selected && e.Item.Enabled)
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
@@ -197,15 +230,17 @@ namespace XiaomiDimming
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float cx = e.ImageRectangle.X + e.ImageRectangle.Width / 2f;
             float cy = e.ImageRectangle.Y + e.ImageRectangle.Height / 2f;
+            // SmallDot indicator (6px * 0.42 radius ~= 2.52px)
+            float r = 2.52f;
             using (var b = new SolidBrush(palette.Accent))
-                g.FillEllipse(b, cx - 3.5f, cy - 3.5f, 7f, 7f);
+                g.FillEllipse(b, cx - r, cy - r, r * 2f, r * 2f);
         }
 
         protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
         {
             int y = e.Item.Height / 2;
             using (var p = new Pen(palette.MenuSeparator, 1f))
-                e.Graphics.DrawLine(p, 10, y, e.Item.Width - 10, y);
+                e.Graphics.DrawLine(p, 8, y, e.Item.Width - 8, y);
         }
 
         protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
@@ -229,6 +264,243 @@ namespace XiaomiDimming
             public override Color MenuItemSelectedGradientEnd { get { return p.MenuHoverBg; } }
             public override Color SeparatorDark { get { return p.MenuSeparator; } }
             public override Color SeparatorLight { get { return p.MenuSeparator; } }
+        }
+    }
+
+    internal sealed class CustomHotkeyDialog : Form
+    {
+        private const int TEST_HOTKEY_ID = 0x7777;
+        private readonly Label previewBox;
+        private readonly Label statusLabel;
+        private readonly Button saveBtn;
+        private readonly Button clearBtn;
+        private readonly Button cancelBtn;
+        private readonly ThemePalette palette;
+
+        public uint SelectedModifiers { get; private set; }
+        public Keys SelectedKey { get; private set; }
+        public string SelectedLabel { get; private set; }
+        public bool Cleared { get; private set; }
+
+        public CustomHotkeyDialog(ThemePalette palette, uint currentMods, Keys currentKey, string currentLabel)
+        {
+            this.palette = palette;
+            SelectedModifiers = currentMods;
+            SelectedKey = currentKey;
+            SelectedLabel = string.IsNullOrEmpty(currentLabel) ? "Listening..." : currentLabel;
+
+            Text = "Custom Global Hotkey";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            TopMost = true;
+            ClientSize = new Size(340, 185);
+            KeyPreview = true;
+            BackColor = palette.MenuBg;
+            ForeColor = palette.TextPrimary;
+            Font = new Font("Segoe UI", 8.8f);
+
+            var titleLbl = new Label
+            {
+                Text = "Press any key combination on your keyboard:",
+                Left = 16, Top = 14, Width = 308, Height = 20,
+                ForeColor = palette.TextSecondary
+            };
+
+            previewBox = new Label
+            {
+                Text = SelectedLabel,
+                Left = 16, Top = 40, Width = 308, Height = 44,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Segoe UI Semibold", 12f),
+                BackColor = palette.MenuHoverBg,
+                ForeColor = palette.Accent,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+
+            statusLabel = new Label
+            {
+                Text = "Tip: Use Ctrl/Alt/Shift + key, or a function key (F1-F24).",
+                Left = 16, Top = 92, Width = 308, Height = 36,
+                ForeColor = palette.TextSecondary,
+                Font = new Font("Segoe UI", 8.2f)
+            };
+
+            saveBtn = new Button
+            {
+                Text = "Save",
+                Left = 16, Top = 138, Width = 96, Height = 30,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = palette.Accent,
+                ForeColor = Color.FromArgb(18, 20, 26),
+                Font = new Font("Segoe UI Semibold", 8.8f),
+                Enabled = (currentKey != Keys.None)
+            };
+            saveBtn.FlatAppearance.BorderSize = 0;
+            saveBtn.Click += delegate
+            {
+                Cleared = false;
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+
+            clearBtn = new Button
+            {
+                Text = "Disable",
+                Left = 122, Top = 138, Width = 96, Height = 30,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = palette.MenuHoverBg,
+                ForeColor = palette.TextPrimary
+            };
+            clearBtn.FlatAppearance.BorderColor = palette.MenuBorder;
+            clearBtn.Click += delegate
+            {
+                SelectedModifiers = 0;
+                SelectedKey = Keys.None;
+                SelectedLabel = "Disabled";
+                Cleared = true;
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+
+            cancelBtn = new Button
+            {
+                Text = "Cancel",
+                Left = 228, Top = 138, Width = 96, Height = 30,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = palette.MenuHoverBg,
+                ForeColor = palette.TextPrimary
+            };
+            cancelBtn.FlatAppearance.BorderColor = palette.MenuBorder;
+            cancelBtn.Click += delegate
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+            };
+
+            Controls.AddRange(new Control[] { titleLbl, previewBox, statusLabel, saveBtn, clearBtn, cancelBtn });
+            HandleCreated += delegate
+            {
+                NativeDwm.ApplyDarkTitleBar(Handle, palette.IsDark);
+                NativeDwm.ApplyRoundedCorners(Handle);
+            };
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            Keys keyCode = keyData & Keys.KeyCode;
+            if (keyCode == Keys.Escape)
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+                return true;
+            }
+            if (IsModifierOnlyKey(keyCode))
+            {
+                uint held = ExtractModifiers(keyData);
+                previewBox.Text = FormatHotkeyCombo(held, Keys.None) + " ...";
+                return true;
+            }
+
+            uint mods = ExtractModifiers(keyData);
+            if (!IsAllowedHotkey(mods, keyCode))
+            {
+                previewBox.Text = FormatKeyName(keyCode);
+                statusLabel.ForeColor = Color.FromArgb(235, 105, 95);
+                statusLabel.Text = "Blocked: plain typing key needs Ctrl, Alt, or Shift (or use F1-F24).";
+                saveBtn.Enabled = false;
+                return true;
+            }
+
+            string formatted = FormatHotkeyCombo(mods, keyCode);
+            previewBox.Text = formatted;
+
+            bool available = MessageWindow.RegisterHotKey(
+                Handle, TEST_HOTKEY_ID, mods | MessageWindow.MOD_NOREPEAT, (uint)keyCode);
+            if (available)
+                MessageWindow.UnregisterHotKey(Handle, TEST_HOTKEY_ID);
+
+            SelectedModifiers = mods;
+            SelectedKey = keyCode;
+            SelectedLabel = formatted;
+            saveBtn.Enabled = true;
+
+            bool altGrRisk = (mods == (MessageWindow.MOD_CONTROL | MessageWindow.MOD_ALT)) &&
+                             ((keyCode >= Keys.A && keyCode <= Keys.Z) || (keyCode >= Keys.D0 && keyCode <= Keys.D9));
+            if (!available)
+            {
+                statusLabel.ForeColor = Color.FromArgb(245, 180, 70);
+                statusLabel.Text = "Warning: Windows reports this combo is already in use by another app.";
+            }
+            else if (altGrRisk)
+            {
+                statusLabel.ForeColor = Color.FromArgb(245, 180, 70);
+                statusLabel.Text = "Available! (Note: Ctrl+Alt+Letter can clash with AltGr on EU layouts.)";
+            }
+            else
+            {
+                statusLabel.ForeColor = palette.IsDark ? Color.FromArgb(110, 215, 140) : Color.FromArgb(30, 140, 65);
+                statusLabel.Text = "Available and ready to save.";
+            }
+            return true;
+        }
+
+        public static bool IsModifierOnlyKey(Keys keyCode)
+        {
+            return keyCode == Keys.ControlKey || keyCode == Keys.ShiftKey || keyCode == Keys.Menu ||
+                   keyCode == Keys.LControlKey || keyCode == Keys.RControlKey ||
+                   keyCode == Keys.LShiftKey || keyCode == Keys.RShiftKey ||
+                   keyCode == Keys.LMenu || keyCode == Keys.RMenu ||
+                   keyCode == Keys.LWin || keyCode == Keys.RWin;
+        }
+
+        public static bool IsAllowedHotkey(uint mods, Keys keyCode)
+        {
+            if (keyCode == Keys.None || IsModifierOnlyKey(keyCode)) return false;
+            if ((mods & ~0x0007u) != 0) return false;
+            if (mods != 0) return true;
+            return (keyCode >= Keys.F1 && keyCode <= Keys.F24) ||
+                   keyCode == Keys.Pause || keyCode == Keys.Scroll || keyCode == Keys.PrintScreen ||
+                   keyCode == Keys.Insert || keyCode == Keys.Home || keyCode == Keys.End ||
+                   keyCode == Keys.PageUp || keyCode == Keys.PageDown;
+        }
+
+        private static uint ExtractModifiers(Keys keyData)
+        {
+            uint m = 0;
+            if ((keyData & Keys.Control) == Keys.Control) m |= MessageWindow.MOD_CONTROL;
+            if ((keyData & Keys.Alt) == Keys.Alt) m |= MessageWindow.MOD_ALT;
+            if ((keyData & Keys.Shift) == Keys.Shift) m |= MessageWindow.MOD_SHIFT;
+            return m;
+        }
+
+        public static string FormatHotkeyCombo(uint mods, Keys key)
+        {
+            var parts = new List<string>();
+            if ((mods & MessageWindow.MOD_CONTROL) != 0) parts.Add("Ctrl");
+            if ((mods & MessageWindow.MOD_ALT) != 0) parts.Add("Alt");
+            if ((mods & MessageWindow.MOD_SHIFT) != 0) parts.Add("Shift");
+            if (key != Keys.None) parts.Add(FormatKeyName(key));
+            return parts.Count == 0 ? "Disabled" : string.Join(" + ", parts.ToArray());
+        }
+
+        private static string FormatKeyName(Keys k)
+        {
+            if (k >= Keys.D0 && k <= Keys.D9) return ((char)('0' + (k - Keys.D0))).ToString();
+            if (k >= Keys.NumPad0 && k <= Keys.NumPad9) return "Num" + (k - Keys.NumPad0);
+            if (k == Keys.Oemtilde) return "`";
+            if (k == Keys.OemMinus) return "-";
+            if (k == Keys.Oemplus) return "=";
+            if (k == Keys.OemOpenBrackets) return "[";
+            if (k == Keys.OemCloseBrackets) return "]";
+            if (k == Keys.OemPipe) return "\\";
+            if (k == Keys.OemSemicolon) return ";";
+            if (k == Keys.OemQuotes) return "'";
+            if (k == Keys.Oemcomma) return ",";
+            if (k == Keys.OemPeriod) return ".";
+            if (k == Keys.OemQuestion) return "/";
+            return k.ToString();
         }
     }
 }

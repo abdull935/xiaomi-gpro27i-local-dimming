@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0] - 2026-12-14
+
+### Compact UI & Custom Global Hotkeys
+- **Redesigned compact tray menu:** Shrunk from 17 top-level rows down to 8 crisp rows (`Segoe UI 8.6 pt`, `4×1 px` row padding, `3 px` menu padding, slim check gutter with `6 px` accent dots, compact `OFF · DisplayPort` header, and native Windows 11 rounded corners via `DWMWA_WINDOW_CORNER_PREFERENCE` on the main menu and all submenus).
+- **`Settings ▸` submenu:** Grouped `Toggle Target`, `Global Hotkey`, `Left-Click Action`, `Enforce Chosen Mode`, `Light/Dark Theme`, `Show Popups`, `Start with Windows`, `Refresh Status`, and `Copy Diagnostics` cleanly under `Settings ▸`.
+- **Custom Global Hotkey Recorder (`Settings ▸ Global Hotkey ▸ Custom...`):** Press any `Ctrl/Alt/Shift + key` or `F1–F24` combo in a themed dark/light capture dialog with live Windows `RegisterHotKey` conflict checking, AltGr warnings, and persistence in `config.txt` (`Custom:<mods>:<vk>`).
+
+### ~3× Faster Switching & Pre-Warmed First Toggle
+- **Pre-warmed read-only startup (`WarmStatus`):** Silently verifies and caches the firmware gate + masked-register preserved bits on app launch/wake (0 writes), cutting the **very first toggle** on DP 180Hz from `~3,500 ms` down to **`~514 ms`**.
+- **Adaptive fast DDC timing:** Measured real `MT9800` 180Hz reply latency (`~6–8 ms`) and switched to an adaptive delay ramp (`8 ms → 16 ms → 30 ms` on retries) with `0 ms` post-read gap, cutting `status` reads from `~900 ms` to **`~338 ms`**.
+- **Optimistic burst write + full bound readback:** Sends pre-validated register writes in a rapid `8 ms`-spaced burst (~250 ms visual switch) followed by full bound readback verification and retry on any dropped packet (cached toggles: **421–788 ms**, **615 ms median**, 24/24 live DP 180Hz toggles passed with 0 failures).
+- **Session-cached preserved-bit consensus:** Avoids redundant masked-register reads when preserved bits already match an earlier confirmed read in the same session, while still triggering full 2-read VSync ISR consensus immediately on any mismatch.
+- **Reduced mid-toggle hard-prime pauses:** Raised periodic VCP `0x10` hard-prime interval from `16` to `64` fast reads (still fast-probes before every read and latches hard-priming on any `6E 81` replay).
+
+### Complete Auto-Remember (`Enforce Chosen Mode`)
+- **PC boot / app launch:** Re-applies your saved mode once at Windows startup if the monitor reverted during reboot (with a 1-time 3 s retry if the GPU driver is still initializing at login).
+- **Monitor idle standby wake (`GUID_CONSOLE_DISPLAY_STATE`):** Catches Windows "turn off my screen after X minutes" OFF → ON transitions (which do not fire `PowerModes.Resume`).
+- **Windows Lock / Unlock (`SessionUnlock`):** Added alongside PC sleep/wake and HDR/display changes, with atomic event debouncing so overlapping wake/unlock events trigger only one clean refresh.
+- **Lock-in fix:** Enabling `Enforce Chosen Mode` now immediately records the current active mode.
+
+### Testing
+- Expanded automated simulated-monitor test suite to **19/19 SelfTests** (added Test #19 covering `WarmStatus` read-only pre-warming, burst-write verification under 30% packet drops, and cached-session ISR glitch recovery).
+
 ## [1.1.0] - 2026-12-14
 
 ### Hardware Verification Summary
