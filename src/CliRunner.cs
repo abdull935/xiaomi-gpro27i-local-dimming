@@ -191,9 +191,9 @@ namespace XiaomiDimming
 
         private static void PrintUsage(TextWriter w)
         {
-            w.WriteLine("Xiaomi G Pro 27i Local Dimming CLI (AMD ADL + NVIDIA NVAPI Experimental)");
+            w.WriteLine("Xiaomi G Pro 27i Local Dimming Controller (AMD ADL + NVIDIA NVAPI Experimental)");
             w.WriteLine("Supported GPUs: AMD (verified) and NVIDIA (experimental). Intel graphics are not supported.");
-            w.WriteLine("Usage: XiaomiDimmingCli.exe <command> [--json]");
+            w.WriteLine("Usage: XiaomiDimming.exe <command> [--json]");
             w.WriteLine("Commands:");
             w.WriteLine("  status   Read current hardware Local Dimming mode & SC2E registers (read-only)");
             w.WriteLine("  probe    Full read-only monitor, EDID, VCP, panel ID & firmware gate diagnostics");

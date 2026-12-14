@@ -22,13 +22,11 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Build deterministic Release binaries (pass 1) & SelfTests
+      - name: Build deterministic Release binary (pass 1) & SelfTests
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
           dotnet build XiaomiDimming.csproj -c Release -o out1 --nologo
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet build XiaomiDimmingCli.csproj -c Release -o out1 --nologo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet build SelfTests.csproj -c Release -o out1 --nologo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -48,23 +46,17 @@ jobs:
           Start-Sleep -Seconds 2
           dotnet build XiaomiDimming.csproj -c Release -o out2 --nologo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet build XiaomiDimmingCli.csproj -c Release -o out2 --nologo
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $sums = @()
-          foreach ($exe in @("XiaomiDimming.exe", "XiaomiDimmingCli.exe")) {
-            $h1 = (Get-FileHash -Algorithm SHA256 "out1\$exe").Hash
-            $h2 = (Get-FileHash -Algorithm SHA256 "out2\$exe").Hash
-            Write-Host "$exe pass1=$h1"
-            Write-Host "$exe pass2=$h2"
-            if ($h1 -ne $h2) {
-              throw "Determinism check FAILED for $exe!"
-            }
-            $sums += "$h1  $exe"
+          $h1 = (Get-FileHash -Algorithm SHA256 "out1\XiaomiDimming.exe").Hash
+          $h2 = (Get-FileHash -Algorithm SHA256 "out2\XiaomiDimming.exe").Hash
+          Write-Host "XiaomiDimming.exe pass1=$h1"
+          Write-Host "XiaomiDimming.exe pass2=$h2"
+          if ($h1 -ne $h2) {
+            throw "Determinism check FAILED for XiaomiDimming.exe!"
           }
-          $sums | Set-Content -Encoding Ascii "out1\SHA256SUMS.txt"
+          "$h1  XiaomiDimming.exe" | Set-Content -Encoding Ascii "out1\SHA256SUMS.txt"
 
-      - name: Verify zero-SDK build.ps1 convenience build & SELFTEST CLI
+      - name: Verify zero-SDK build.ps1 convenience build
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
@@ -76,7 +68,6 @@ jobs:
           name: XiaomiDimming-win-x64
           path: |
             out1/XiaomiDimming.exe
-            out1/XiaomiDimmingCli.exe
             out1/SHA256SUMS.txt
 
   release:
@@ -99,7 +90,6 @@ jobs:
         with:
           subject-path: |
             release/XiaomiDimming.exe
-            release/XiaomiDimmingCli.exe
             release/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -107,6 +97,5 @@ jobs:
         with:
           files: |
             release/XiaomiDimming.exe
-            release/XiaomiDimmingCli.exe
             release/SHA256SUMS.txt
           generate_release_notes: true

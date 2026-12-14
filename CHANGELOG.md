@@ -24,14 +24,14 @@ All notable changes to this project will be documented in this file.
 - **Safe graceful Exit:** Runs DDC transactions on a tracked foreground thread and waits up to 7 s on Exit instead of terminating mid-write.
 
 ### CLI & UX
-- **Dedicated console CLI (`XiaomiDimmingCli.exe`):** Synchronous `/target:exe` binary for scripts and Stream Deck with `status`, `probe` (read-only), `toggle`, `high`, `medium`, `low`, `off`, `--json`, and structured exit codes (`0=ok, 1=error, 2=usage, 3=not-found, 4=firmware/policy, 5=timeout/protocol, 6=partial-state`).
+- **Built-in CLI (`probe`, `--json`, structured exit codes):** `XiaomiDimming.exe` supports `status`, `probe` (read-only), `toggle`, `high`, `medium`, `low`, `off`, `--json`, and structured exit codes (`0=ok, 1=error, 2=usage, 3=not-found, 4=firmware/policy, 5=timeout/protocol, 6=partial-state`).
 - **Safer hotkeys:** Changed default hotkey to `Ctrl + Alt + F11` (AltGr-safe), removed bare `F9` (migrating old configs with a log warning), and labeled `Ctrl + Alt + L` / `D` with an AltGr note.
 - **Opt-in Enforce Mode:** Optionally re-applies your last chosen mode once after wake, display change, or monitor reconnect (default off, strictly non-looping).
 - **Menu & input polish:** Refresh on menu open (>5 s stale, zero background polling), single-slot latest-wins pending queue while busy, auto-updating Start-with-Windows path when the `.exe` moves, configurable Left-Click Action (`Toggle` / `Open Menu`) with 400 ms debounce, and embedded `PerMonitorV2` + Windows 10/11 `app.manifest`.
 
 ### Build, Testing & Documentation
 - **18 automated simulated-monitor self-tests (`SelfTests.exe`):** Run automatically in `build.ps1` and GitHub Actions CI.
-- **True deterministic release builds:** Added SDK-style `XiaomiDimming.csproj`, `XiaomiDimmingCli.csproj`, and `SelfTests.csproj` with `<Deterministic>true</Deterministic>` and dual-build SHA-256 equality verification in CI.
+- **True deterministic release builds:** Added SDK-style `XiaomiDimming.csproj` and `SelfTests.csproj` with `<Deterministic>true</Deterministic>` and dual-build SHA-256 equality verification in CI.
 - **Hardened CI:** Least-privilege workflow permissions (`contents: read` top-level; write/attestation scoped to tag-only `release` job), SHA-pinned GitHub Actions, `.github/dependabot.yml`, `SHA256SUMS.txt`, and build provenance attestation.
 - **Honest docs:** Corrected README metrics and claims; added `SECURITY.md`, `CHANGELOG.md`, and `docs/PROTOCOL.md`.
 

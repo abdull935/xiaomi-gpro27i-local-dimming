@@ -1,6 +1,6 @@
-# Xiaomi G Pro 27i — Local Dimming Tray & CLI Controller
+# Xiaomi G Pro 27i — Local Dimming Tray Controller
 
-A silent Windows system-tray, global-hotkey, and console CLI utility that toggles **Mini LED Local Dimming** (**Off · Low · Medium · High**) on the **Xiaomi Mini LED Gaming Monitor G Pro 27i** (`P27QBA-RGPGL` / EDID `XMI27B2`) directly from Windows over **DisplayPort (180Hz)** or **HDMI** — without reaching behind your monitor for the OSD joystick.
+A silent Windows system-tray and global-hotkey utility that toggles **Mini LED Local Dimming** (**Off · Low · Medium · High**) on the **Xiaomi Mini LED Gaming Monitor G Pro 27i** (`P27QBA-RGPGL` / EDID `XMI27B2`) directly from Windows over **DisplayPort (180Hz)** or **HDMI** — without reaching behind your monitor for the OSD joystick.
 
 ---
 
@@ -18,7 +18,7 @@ This tool uses the monitor's MediaTek/MStar `CMD 0xCC` Table #1 DDC/CI scaler re
 - **AltGr-Safe Global Hotkey** — Default `Ctrl + Alt + F11` (customizable to `Ctrl+Alt+F9`, `Alt+F12`, `Ctrl+Shift+L`, `Ctrl+Alt+L`, `Ctrl+Alt+D`, or `Disabled`).
 - **Configurable Left-Click + Debounce** — Single left-click toggles **Off ↔ High** (or **Off ↔ Medium**), or can be switched to **Open Menu**; includes a 400 ms double-click debounce.
 - **All 4 Hardware Modes + Opt-In Enforce Mode** — Right-click to select **High, Medium, Low, or Off**, change your **Toggle Target**, switch **Dark / Light Theme**, or enable **Enforce Chosen Mode (after wake/HDR)** to re-apply your chosen mode once after wake, display change, or monitor reconnect.
-- **Dedicated Console CLI (`XiaomiDimmingCli.exe`)** — True synchronous console executable with machine-readable `--json`, read-only `probe`, and structured exit codes for scripts, Stream Deck, and AutoHotkey.
+- **Built-In CLI Commands** — Supports `probe`, `status`, `toggle`, `high`, `medium`, `low`, `off`, and `--json` from PowerShell for scripts, Stream Deck, and AutoHotkey.
 - **Diagnostics & Rolling Log** — Logs every operation, retry metric, and error to `%AppData%\XiaomiDimming\log.txt` (256 KB rolling + `.old`), with a 1-click **Copy Diagnostics** button in the tray menu.
 - **Zero EEPROM Wear** — Talks exclusively to volatile hardware scaler registers (`SC2E`), never touches flash/EEPROM, never locks the OSD, and never resets Brightness.
 
@@ -26,7 +26,7 @@ This tool uses the monitor's MediaTek/MStar `CMD 0xCC` Table #1 DDC/CI scaler re
 
 ## Quick Start
 
-1. Download **`XiaomiDimming.exe`** (tray app) and optionally **`XiaomiDimmingCli.exe`** (console CLI) from the [Releases](../../releases) page — or build locally from source.
+1. Download **`XiaomiDimming.exe`** from the [Releases](../../releases) page — or build it yourself from source.
 2. Double-click **`XiaomiDimming.exe`**. Look for the circular icon in your Windows system tray (click `^` next to the clock if hidden):
    - **Amber sunburst** = Local Dimming **ON** (`High` / `Medium` / `Low`)
    - **Gray slashed circle** = Local Dimming **OFF**
@@ -41,22 +41,22 @@ This tool uses the monitor's MediaTek/MStar `CMD 0xCC` Table #1 DDC/CI scaler re
 
 ---
 
-## Console CLI (`XiaomiDimmingCli.exe`)
+## Optional Command-Line Usage (PowerShell / Stream Deck / AutoHotkey)
 
-Use **`XiaomiDimmingCli.exe`** (recommended over `XiaomiDimming.exe` for batch files, PowerShell scripts, and Stream Deck because it blocks synchronously and returns reliable exit codes):
+You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (append `| Out-Host` in PowerShell so it waits to print console output):
 
 ```powershell
-XiaomiDimmingCli.exe probe           # Full read-only EDID, VCP, panel ID & firmware gate diagnostics
-XiaomiDimmingCli.exe probe --json    # Machine-readable JSON output
-XiaomiDimmingCli.exe status          # Read current hardware state & SC2E registers (read-only)
-XiaomiDimmingCli.exe toggle          # Flip Off <-> High (or Medium, based on Toggle Target)
-XiaomiDimmingCli.exe high            # Switch to High
-XiaomiDimmingCli.exe medium          # Switch to Medium
-XiaomiDimmingCli.exe low             # Switch to Low
-XiaomiDimmingCli.exe off             # Switch to Off
+.\XiaomiDimming.exe probe  | Out-Host        # Full read-only EDID, VCP, panel ID & firmware gate diagnostics
+.\XiaomiDimming.exe probe --json | Out-Host  # Machine-readable JSON output
+.\XiaomiDimming.exe status | Out-Host        # Read current hardware state & SC2E registers (read-only)
+.\XiaomiDimming.exe toggle | Out-Host        # Flip Off <-> High (or Medium, based on Toggle Target)
+.\XiaomiDimming.exe high   | Out-Host        # Switch to High
+.\XiaomiDimming.exe medium | Out-Host        # Switch to Medium
+.\XiaomiDimming.exe low    | Out-Host        # Switch to Low
+.\XiaomiDimming.exe off    | Out-Host        # Switch to Off
 ```
 
-### CLI Exit Codes
+### Exit Codes
 | Code | Meaning |
 |---|---|
 | `0` | Success |
@@ -76,14 +76,14 @@ XiaomiDimmingCli.exe off             # Switch to Off
 | **Monitor** | **Xiaomi G Pro 27i (`XMI27B2`)** | Strictly verified by 12-byte EDID header (`00 FF FF FF FF FF FF 00 61 A9 B2 27`) |
 | **Firmware** | **Verified on `V1.0.07`** | Only firmware fingerprints listed in `KnownFirmware.VerifiedProfiles` allow writes. All other firmware runs in **read-only mode** (`probe` / `status` only). Advanced escape hatch: `allow_unknown_firmware=true` in `%AppData%\XiaomiDimming\config.txt` (skips VCP fingerprint only — never skips panel string or `SC2E` sanity checks). |
 | **AMD GPUs** | **Hardware-verified** | Tested on Radeon RX 9070 XT over **DisplayPort 180Hz** and **HDMI** (`atiadlxx.dll`) |
-| **NVIDIA GPUs** | **Experimental — not hardware-verified** | Implemented via `nvapi64.dll` (`NvAPI_I2CWrite`/`Read`), gated behind checksum-validated address probing + bound VCP round-trip + firmware gate before any write. Community testing welcome via `XiaomiDimmingCli.exe probe`! |
+| **NVIDIA GPUs** | **Experimental — not hardware-verified** | Implemented via `nvapi64.dll` (`NvAPI_I2CWrite`/`Read`), gated behind checksum-validated address probing + bound VCP round-trip + firmware gate before any write. Community testing welcome via `.\XiaomiDimming.exe probe \| Out-Host`! |
 | **Intel GPUs** | **Not supported** | Monitors connected directly to Intel integrated or discrete graphics outputs are **not supported**. |
 | **OS** | **Windows 10 / 11 (64-bit)** | Uses built-in .NET Framework 4.8 — zero extra runtimes required |
 
 > **On another firmware (`1.0.0.6`, `1.0.0.8`+) or an NVIDIA GPU?**
-> Run the 100% read-only probe command and paste the output into a [Firmware / NVIDIA Probe Issue](../../issues/new?template=firmware-or-nvidia-probe.yml) so we can verify compatibility and add your firmware fingerprint:
+> Run the 100% read-only probe command in PowerShell and paste the output into a [Firmware / NVIDIA Probe Issue](../../issues/new?template=firmware-or-nvidia-probe.yml) so we can verify compatibility and add your firmware fingerprint:
 > ```powershell
-> .\XiaomiDimmingCli.exe probe
+> .\XiaomiDimming.exe probe | Out-Host
 > ```
 
 ---
@@ -92,7 +92,7 @@ XiaomiDimmingCli.exe off             # Switch to Off
 
 This utility was **self-reviewed** (not externally audited); see **[SECURITY.md](SECURITY.md)** for the full threat model, non-bypassable command allowlist (`DdcCommandPolicy`), and what is never sent. Key points:
 
-- **Pure user-mode .NET 4.8 x64 binaries** — zero kernel drivers (no `WinRing0.sys`), zero process memory access/injection, zero `SetWindowsHookEx` hooks, zero screen overlays, zero network traffic.
+- **Pure user-mode .NET 4.8 x64 binary** — zero kernel drivers (no `WinRing0.sys`), zero process memory access/injection, zero `SetWindowsHookEx` hooks, zero screen overlays, zero network traffic.
 - **Anti-DLL Hijacking** — loads `atiadlxx.dll` and `nvapi64.dll` strictly from `C:\Windows\System32` via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
 - **Transparent source** — dependency-free C# source in [`src/`](src/) with 18 automated simulated-monitor safety tests in [`tests/`](tests/).
 
@@ -111,7 +111,6 @@ Requires the [.NET SDK](https://dotnet.microsoft.com/) (build-time `Microsoft.NE
 git clone https://github.com/abdull935/xiaomi-gpro27i-local-dimming.git
 cd xiaomi-gpro27i-local-dimming
 dotnet build XiaomiDimming.csproj -c Release -o dist
-dotnet build XiaomiDimmingCli.csproj -c Release -o dist
 dotnet build SelfTests.csproj -c Release -o dist
 .\dist\SelfTests.exe
 ```
@@ -123,7 +122,7 @@ Windows 10/11 includes legacy 64-bit `csc.exe` out of the box (no SDK required):
 .\build.ps1
 ```
 
-This compiles `dist\XiaomiDimming.exe`, `dist\XiaomiDimmingCli.exe`, and `dist\SelfTests.exe` with `/warn:4 /warnaserror` and runs all automated tests. *(Note: legacy `csc.exe` embeds random MVIDs/timestamps, so `build.ps1` binaries are functionally equivalent but **not** byte-identical to the deterministic `dotnet` CI release SHA-256.)*
+This compiles `dist\XiaomiDimming.exe` and `dist\SelfTests.exe` with `/warn:4 /warnaserror` and runs all automated tests. *(Note: legacy `csc.exe` embeds random MVIDs/timestamps, so `build.ps1` binaries are functionally equivalent but **not** byte-identical to the deterministic `dotnet` CI release SHA-256.)*
 
 ---
 

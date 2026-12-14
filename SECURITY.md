@@ -62,7 +62,7 @@ Every outgoing I2C address and DDC/CI payload passes through `DdcCommandPolicy` 
 
 ## 4. Windows Host & Anti-Cheat Safety
 
-- **No kernel drivers:** Pure user-mode .NET Framework 4.8 x64 binaries (`XiaomiDimming.exe` and `XiaomiDimmingCli.exe`). Zero `.sys` drivers (no `WinRing0.sys`).
+- **No kernel drivers:** Pure user-mode .NET Framework 4.8 x64 binary (`XiaomiDimming.exe`). Zero `.sys` drivers (no `WinRing0.sys`).
 - **No process injection or input hooks:** Zero `OpenProcess`, `ReadProcessMemory`, `WriteProcessMemory`, `SetWindowsHookEx`, or screen overlays. Uses standard OS-managed `RegisterHotKey`.
 - **No network access:** Zero HTTP/socket calls, zero telemetry, zero auto-updater.
 - **Anti-DLL Hijacking:** `atiadlxx.dll` and `nvapi64.dll` are loaded exclusively via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` (`0x800`), so a malicious DLL placed next to the `.exe` in `Downloads` is ignored.
@@ -74,4 +74,4 @@ Every outgoing I2C address and DDC/CI payload passes through `DdcCommandPolicy` 
 
 ## 5. Reporting Issues
 
-If you discover a safety bug or protocol issue, please open a GitHub issue with the output of `XiaomiDimmingCli.exe probe` or the tray's **Copy Diagnostics** button (which contains no personal data).
+If you discover a safety bug or protocol issue, please open a GitHub issue with the output of `.\XiaomiDimming.exe probe | Out-Host` or the tray's **Copy Diagnostics** button (which contains no personal data).
