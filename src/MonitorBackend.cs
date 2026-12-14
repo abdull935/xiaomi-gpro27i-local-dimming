@@ -5,29 +5,6 @@ using System.Threading;
 
 namespace XiaomiDimming
 {
-    public enum DimmingState
-    {
-        Unknown,
-        Off,
-        Low,
-        Medium,
-        High
-    }
-
-    public struct DimmingSnapshot
-    {
-        public DimmingState State;
-        public string GpuVendor;
-        public string Connector;
-        public byte R4A, R8C, R78, R79, R3E, R87, R49;
-
-        public string FormatRegisters()
-        {
-            return string.Format("4A={0:X2} 8C={1:X2} 78={2:X2} 79={3:X2} 3E={4:X2} 87={5:X2} 49={6:X2}",
-                R4A, R8C, R78, R79, R3E, R87, R49);
-        }
-    }
-
     internal interface IDdcSession : IDisposable
     {
         string GpuVendor { get; }
@@ -63,7 +40,6 @@ namespace XiaomiDimming
         ///   Bytes 0..7 : 00 FF FF FF FF FF FF 00 (standard EDID header)
         ///   Bytes 8..9 : 61 A9 ("XMI" compressed 5-bit ASCII manufacturer ID)
         ///   Bytes 10..11: B2 27 (Product Code 0x27B2 LE -> XMI27B2)
-        /// Refusing generic "Mi Monitor" matches ensures we never touch a different Xiaomi monitor model.
         /// </summary>
         public static bool IsXiaomiGPro27i(byte[] edid)
         {
@@ -72,26 +48,6 @@ namespace XiaomiDimming
                    edid[4] == 0xFF && edid[5] == 0xFF && edid[6] == 0xFF && edid[7] == 0x00 &&
                    edid[8] == 0x61 && edid[9] == 0xA9 &&
                    edid[10] == 0xB2 && edid[11] == 0x27;
-        }
-    }
-
-    internal static class DdcPacketBuilder
-    {
-        /// <summary>
-        /// Builds a complete DDC/CI write frame starting with 0x6E:
-        /// [0x6E, 0x51, 0x80|len, payload..., xor_checksum]
-        /// </summary>
-        public static byte[] BuildFullWriteFrame(byte[] payload)
-        {
-            byte[] pkt = new byte[payload.Length + 4];
-            pkt[0] = 0x6E;
-            pkt[1] = 0x51;
-            pkt[2] = (byte)(0x80 | payload.Length);
-            Array.Copy(payload, 0, pkt, 3, payload.Length);
-            byte chk = 0;
-            for (int i = 0; i < pkt.Length - 1; i++) chk ^= pkt[i];
-            pkt[pkt.Length - 1] = chk;
-            return pkt;
         }
     }
 
@@ -255,7 +211,7 @@ namespace XiaomiDimming
                     for (int d = 0; d < numDisp; d++)
                     {
                         var di = (ADLDisplayInfo)Marshal.PtrToStructure(IntPtr.Add(pDisp, d * dSize), typeof(ADLDisplayInfo));
-                        if ((di.iDisplayInfoValue & 1) == 0) continue;
+                        if ((di.iDisplayInfoMask & 1) == 0 || (di.iDisplayInfoValue & 1) == 0) continue;
 
                         var edid = new ADLDisplayEDIDData
                         {
@@ -293,7 +249,9 @@ namespace XiaomiDimming
 
         public bool WriteDdcPayload(byte[] payload)
         {
-            byte[] pkt = DdcPacketBuilder.BuildFullWriteFrame(payload);
+            DdcCommandPolicy.CheckI2cAddress(DdcFrames.DDC_WRITE_ADDR);
+            DdcCommandPolicy.CheckPayload(payload);
+            byte[] pkt = DdcFrames.BuildWriteFrame(payload);
             byte[] dummy = new byte[1];
             int zero = 0;
             return fnDdcAccess(adapterIdx, dispIdx, 0, 0, pkt.Length, pkt, ref zero, dummy) == ADL_OK;
@@ -301,7 +259,8 @@ namespace XiaomiDimming
 
         public bool ReadDdcRaw(byte[] recvBuf)
         {
-            byte[] readCmd = new byte[] { 0x6F };
+            DdcCommandPolicy.CheckI2cAddress(DdcFrames.DDC_READ_ADDR);
+            byte[] readCmd = new byte[] { DdcFrames.DDC_READ_ADDR };
             int rLen = recvBuf.Length;
             return fnDdcAccess(adapterIdx, dispIdx, 0, 0, 1, readCmd, ref rLen, recvBuf) == ADL_OK;
         }
@@ -327,7 +286,63 @@ namespace XiaomiDimming
     }
 
     // =========================================================================
-    // NVIDIA GeForce / RTX Backend (System32\nvapi64.dll - NvAPI_I2CWrite/Read)
+    // Testable NVAPI Read-Address Latching Helper (Fixes H4)
+    // =========================================================================
+    internal sealed class NvapiReadAddrSelector
+    {
+        private byte latchedAddr = 0;
+
+        public byte LatchedAddress { get { return latchedAddr; } }
+
+        /// <summary>
+        /// Probes 0x6F then 0x6E until one produces a checksum-valid DDC/CI reply frame,
+        /// then permanently latches that address for the rest of the session.
+        /// Never latches on garbage bytes that merely happen to start with 0x6E.
+        /// </summary>
+        public bool ReadWithProbe(byte[] recvBuf, Func<byte, byte[], bool> rawRead)
+        {
+            if (latchedAddr != 0)
+            {
+                DdcCommandPolicy.CheckI2cAddress(latchedAddr);
+                return rawRead(latchedAddr, recvBuf);
+            }
+
+            byte[] candidates = new byte[] { DdcFrames.DDC_READ_ADDR, DdcFrames.DDC_WRITE_ADDR };
+            byte[] fallbackBuf = null;
+            bool anySuccess = false;
+
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                byte addr = candidates[i];
+                DdcCommandPolicy.CheckI2cAddress(addr);
+                byte[] attemptBuf = new byte[recvBuf.Length];
+                if (rawRead(addr, attemptBuf))
+                {
+                    if (DdcFrames.IsChecksumValidDdcReply(attemptBuf))
+                    {
+                        latchedAddr = addr;
+                        Array.Copy(attemptBuf, 0, recvBuf, 0, recvBuf.Length);
+                        return true;
+                    }
+                    if (!anySuccess)
+                    {
+                        anySuccess = true;
+                        fallbackBuf = attemptBuf;
+                    }
+                }
+            }
+
+            if (anySuccess && fallbackBuf != null)
+            {
+                Array.Copy(fallbackBuf, 0, recvBuf, 0, recvBuf.Length);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    // =========================================================================
+    // NVIDIA GeForce / RTX Backend (System32\nvapi64.dll - Experimental)
     // =========================================================================
     internal sealed class NvidiaNvapiSession : IDdcSession
     {
@@ -345,8 +360,6 @@ namespace XiaomiDimming
         private const uint ID_GPU_GetEDID          = 0x37D32E69;
         private const uint ID_I2CRead              = 0x2FDE12C5;
         private const uint ID_I2CWrite             = 0xE812EB07;
-        private const uint ID_I2CReadEx            = 0x4D7B0709;
-        private const uint ID_I2CWriteEx           = 0x283AC65A;
 
         // Exact MSVC x64 (#pragma pack(push, 8)) NV_I2C_INFO_V3 layout (64 bytes)
         [StructLayout(LayoutKind.Sequential, Pack = 8)]
@@ -394,20 +407,23 @@ namespace XiaomiDimming
         private delegate int PfnGetEdid(IntPtr hGpu, uint displayOutputId, ref NV_EDID_V3 edid);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int PfnI2CTransfer(IntPtr hGpu, ref NV_I2C_INFO_V3 i2cInfo);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        private delegate int PfnI2CTransferEx(IntPtr hGpu, ref NV_I2C_INFO_V3 i2cInfo, uint[] extra);
 
-        private IntPtr hDll;
-        private PfnUnload fnUnload;
-        private PfnI2CTransfer fnI2CRead;
-        private PfnI2CTransfer fnI2CWrite;
-        private PfnI2CTransferEx fnI2CReadEx;
-        private PfnI2CTransferEx fnI2CWriteEx;
+        // Process-lifetime NVAPI singleton state (never call NvAPI_Unload or FreeLibrary repeatedly)
+        private static readonly object NvInitLock = new object();
+        private static IntPtr s_hDll = IntPtr.Zero;
+        private static bool s_initialized = false;
+        private static PfnEnumPhysicalGPUs s_fnEnumGpus;
+        private static PfnGetActiveOutputs s_fnActiveOutputs;
+        private static PfnGetOutputType s_fnOutputType;
+        private static PfnGetEdid s_fnGetEdid;
+        private static PfnI2CTransfer s_fnI2CRead;
+        private static PfnI2CTransfer s_fnI2CWrite;
+
         private IntPtr hPhysicalGpu;
         private uint displayMask;
-        private bool initialized;
+        private readonly NvapiReadAddrSelector readAddrSelector = new NvapiReadAddrSelector();
 
-        public string GpuVendor { get { return "NVIDIA"; } }
+        public string GpuVendor { get { return "NVIDIA (Experimental)"; } }
         public string Connector { get; private set; }
 
         private static T QueryDelegate<T>(PfnQueryInterface qi, uint id) where T : class
@@ -417,62 +433,69 @@ namespace XiaomiDimming
             return Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
         }
 
-        public static NvidiaNvapiSession TryOpen(out string diagnostic)
+        private static bool EnsureInitialized(out string diagnostic)
         {
             diagnostic = null;
-            IntPtr h = NativeDllLoader.LoadSystemLibrary("nvapi64.dll");
-            if (h == IntPtr.Zero)
+            lock (NvInitLock)
             {
-                diagnostic = "NVIDIA NVAPI (System32\\nvapi64.dll) not installed.";
-                return null;
-            }
+                if (s_initialized) return true;
 
-            var s = new NvidiaNvapiSession { hDll = h };
-            try
-            {
-                IntPtr pQi = NativeDllLoader.GetProcAddress(h, "nvapi_QueryInterface");
+                if (s_hDll == IntPtr.Zero)
+                {
+                    s_hDll = NativeDllLoader.LoadSystemLibrary("nvapi64.dll");
+                    if (s_hDll == IntPtr.Zero)
+                    {
+                        diagnostic = "NVIDIA NVAPI (System32\\nvapi64.dll) not installed.";
+                        return false;
+                    }
+                }
+
+                IntPtr pQi = NativeDllLoader.GetProcAddress(s_hDll, "nvapi_QueryInterface");
                 if (pQi == IntPtr.Zero)
                 {
                     diagnostic = "nvapi_QueryInterface not found.";
-                    s.Dispose();
-                    return null;
+                    return false;
                 }
 
                 var qi = (PfnQueryInterface)Marshal.GetDelegateForFunctionPointer(pQi, typeof(PfnQueryInterface));
                 var fnInit = QueryDelegate<PfnInitialize>(qi, ID_Initialize);
-                s.fnUnload = QueryDelegate<PfnUnload>(qi, ID_Unload);
-                var fnEnumGpus = QueryDelegate<PfnEnumPhysicalGPUs>(qi, ID_EnumPhysicalGPUs);
-                var fnActiveOutputs = QueryDelegate<PfnGetActiveOutputs>(qi, ID_GPU_GetActiveOutputs);
-                var fnOutputType = QueryDelegate<PfnGetOutputType>(qi, ID_GPU_GetOutputType);
-                var fnGetEdid = QueryDelegate<PfnGetEdid>(qi, ID_GPU_GetEDID);
-                s.fnI2CRead = QueryDelegate<PfnI2CTransfer>(qi, ID_I2CRead);
-                s.fnI2CWrite = QueryDelegate<PfnI2CTransfer>(qi, ID_I2CWrite);
-                s.fnI2CReadEx = QueryDelegate<PfnI2CTransferEx>(qi, ID_I2CReadEx);
-                s.fnI2CWriteEx = QueryDelegate<PfnI2CTransferEx>(qi, ID_I2CWriteEx);
+                s_fnEnumGpus = QueryDelegate<PfnEnumPhysicalGPUs>(qi, ID_EnumPhysicalGPUs);
+                s_fnActiveOutputs = QueryDelegate<PfnGetActiveOutputs>(qi, ID_GPU_GetActiveOutputs);
+                s_fnOutputType = QueryDelegate<PfnGetOutputType>(qi, ID_GPU_GetOutputType);
+                s_fnGetEdid = QueryDelegate<PfnGetEdid>(qi, ID_GPU_GetEDID);
+                s_fnI2CRead = QueryDelegate<PfnI2CTransfer>(qi, ID_I2CRead);
+                s_fnI2CWrite = QueryDelegate<PfnI2CTransfer>(qi, ID_I2CWrite);
 
-                if (fnInit == null || fnEnumGpus == null || fnActiveOutputs == null || fnGetEdid == null ||
-                    (s.fnI2CWrite == null && s.fnI2CWriteEx == null) ||
-                    (s.fnI2CRead == null && s.fnI2CReadEx == null))
+                if (fnInit == null || s_fnEnumGpus == null || s_fnActiveOutputs == null ||
+                    s_fnGetEdid == null || s_fnI2CWrite == null || s_fnI2CRead == null)
                 {
                     diagnostic = "Required NVAPI entry points unavailable.";
-                    s.Dispose();
-                    return null;
+                    return false;
                 }
 
                 if (fnInit() != NVAPI_OK)
                 {
                     diagnostic = "NvAPI_Initialize failed.";
-                    s.Dispose();
-                    return null;
+                    return false;
                 }
-                s.initialized = true;
 
+                s_initialized = true;
+                return true;
+            }
+        }
+
+        public static NvidiaNvapiSession TryOpen(out string diagnostic)
+        {
+            if (!EnsureInitialized(out diagnostic))
+                return null;
+
+            try
+            {
                 IntPtr[] gpus = new IntPtr[NVAPI_MAX_PHYSICAL_GPUS];
                 int gpuCount = 0;
-                if (fnEnumGpus(gpus, out gpuCount) != NVAPI_OK || gpuCount <= 0)
+                if (s_fnEnumGpus(gpus, out gpuCount) != NVAPI_OK || gpuCount <= 0)
                 {
                     diagnostic = "No NVIDIA physical GPUs found.";
-                    s.Dispose();
                     return null;
                 }
 
@@ -481,7 +504,7 @@ namespace XiaomiDimming
                 for (int g = 0; g < gpuCount; g++)
                 {
                     uint activeMask = 0;
-                    if (fnActiveOutputs(gpus[g], out activeMask) != NVAPI_OK || activeMask == 0)
+                    if (s_fnActiveOutputs(gpus[g], out activeMask) != NVAPI_OK || activeMask == 0)
                         continue;
 
                     for (int bit = 0; bit < 32; bit++)
@@ -498,44 +521,42 @@ namespace XiaomiDimming
                             offset = 0
                         };
 
-                        if (fnGetEdid(gpus[g], mask, ref edid) == NVAPI_OK &&
+                        if (s_fnGetEdid(gpus[g], mask, ref edid) == NVAPI_OK &&
                             EdidVerifier.IsXiaomiGPro27i(edid.EDID_Data))
                         {
-                            s.hPhysicalGpu = gpus[g];
-                            s.displayMask = mask;
-                            string conn = "Digital";
+                            string conn = "Digital (~EDID)";
                             if (edid.EDID_Data[20] >= 0x80)
                             {
                                 int iface = edid.EDID_Data[20] & 0x0F;
-                                if (iface == 5) conn = "DisplayPort";
-                                else if (iface == 2 || iface == 3) conn = "HDMI";
+                                if (iface == 5) conn = "DisplayPort (~EDID)";
+                                else if (iface == 2 || iface == 3) conn = "HDMI (~EDID)";
                             }
-                            if (conn == "Digital" && fnOutputType != null)
+                            return new NvidiaNvapiSession
                             {
-                                int ot;
-                                if (fnOutputType(gpus[g], mask, out ot) == NVAPI_OK && ot == 2) conn = "DP/HDMI";
-                            }
-                            s.Connector = conn;
-                            return s;
+                                hPhysicalGpu = gpus[g],
+                                displayMask = mask,
+                                Connector = conn
+                            };
                         }
                     }
                 }
 
                 diagnostic = "NVIDIA NVAPI active, but Xiaomi G Pro 27i (EDID XMI27B2) not found on active outputs.";
-                s.Dispose();
                 return null;
             }
             catch (Exception ex)
             {
                 diagnostic = "NVIDIA NVAPI error: " + ex.Message;
-                s.Dispose();
                 return null;
             }
         }
 
         public bool WriteDdcPayload(byte[] payload)
         {
-            byte[] full = DdcPacketBuilder.BuildFullWriteFrame(payload);
+            DdcCommandPolicy.CheckI2cAddress(DdcFrames.DDC_WRITE_ADDR);
+            DdcCommandPolicy.CheckPayload(payload);
+
+            byte[] full = DdcFrames.BuildWriteFrame(payload);
             byte[] regAddr = new byte[] { full[1] }; // 0x51
             int dataLen = full.Length - 2;
             byte[] data = new byte[dataLen];
@@ -553,7 +574,7 @@ namespace XiaomiDimming
                     version = (3u << 16) | (uint)Marshal.SizeOf(typeof(NV_I2C_INFO_V3)),
                     displayMask = displayMask,
                     bIsDDCPort = 1,
-                    i2cDevAddress = 0x6E,
+                    i2cDevAddress = DdcFrames.DDC_WRITE_ADDR,
                     pbI2cRegAddress = pReg,
                     regAddrSize = 1,
                     pbData = pData,
@@ -564,16 +585,7 @@ namespace XiaomiDimming
                     bIsPortIdSet = 0
                 };
 
-                if (fnI2CWrite != null && fnI2CWrite(hPhysicalGpu, ref info) == NVAPI_OK)
-                    return true;
-
-                if (fnI2CWriteEx != null)
-                {
-                    uint[] extra = new uint[] { 1, 0 };
-                    if (fnI2CWriteEx(hPhysicalGpu, ref info, extra) == NVAPI_OK)
-                        return true;
-                }
-                return false;
+                return s_fnI2CWrite(hPhysicalGpu, ref info) == NVAPI_OK;
             }
             finally
             {
@@ -587,38 +599,31 @@ namespace XiaomiDimming
             IntPtr pData = Marshal.AllocHGlobal(recvBuf.Length);
             try
             {
-                byte[] addrs = new byte[] { 0x6F, 0x6E };
-                for (int i = 0; i < addrs.Length; i++)
+                return readAddrSelector.ReadWithProbe(recvBuf, delegate(byte addr, byte[] dest)
                 {
                     var info = new NV_I2C_INFO_V3
                     {
                         version = (3u << 16) | (uint)Marshal.SizeOf(typeof(NV_I2C_INFO_V3)),
                         displayMask = displayMask,
                         bIsDDCPort = 1,
-                        i2cDevAddress = addrs[i],
+                        i2cDevAddress = addr,
                         pbI2cRegAddress = IntPtr.Zero,
                         regAddrSize = 0,
                         pbData = pData,
-                        cbSize = (uint)recvBuf.Length,
+                        cbSize = (uint)dest.Length,
                         i2cSpeed = NVAPI_I2C_SPEED_DEPRECATED,
                         i2cSpeedKhz = NVAPI_I2C_SPEED_DEFAULT,
                         portId = 0,
                         bIsPortIdSet = 0
                     };
 
-                    bool ok = false;
-                    if (fnI2CRead != null && fnI2CRead(hPhysicalGpu, ref info) == NVAPI_OK)
-                        ok = true;
-                    else if (fnI2CReadEx != null && fnI2CReadEx(hPhysicalGpu, ref info, new uint[] { 1, 0 }) == NVAPI_OK)
-                        ok = true;
-
-                    if (ok)
+                    if (s_fnI2CRead(hPhysicalGpu, ref info) == NVAPI_OK)
                     {
-                        Marshal.Copy(pData, recvBuf, 0, recvBuf.Length);
+                        Marshal.Copy(pData, dest, 0, dest.Length);
                         return true;
                     }
-                }
-                return false;
+                    return false;
+                });
             }
             finally
             {
@@ -628,186 +633,454 @@ namespace XiaomiDimming
 
         public void Dispose()
         {
-            if (initialized && fnUnload != null)
-            {
-                try { fnUnload(); } catch { }
-                initialized = false;
-            }
-            if (hDll != IntPtr.Zero)
-            {
-                NativeDllLoader.FreeLibrary(hDll);
-                hDll = IntPtr.Zero;
-            }
+            // Intentionally keep nvapi64.dll loaded and initialized for process lifetime to avoid
+            // known driver thread/TLS instability when repeatedly unloading/reloading NVAPI.
         }
     }
 
     // =========================================================================
-    // Unified Xiaomi G Pro 27i SC2E Local Dimming Controller (AMD + NVIDIA)
+    // Testable Protocol & Local Dimming Engine (Used by Both App & SelfTests)
     // =========================================================================
-    public static class XiaomiMonitorController
+    internal sealed class DimmingEngine
     {
-        // Window-relative SC2E scaler register addresses (firmware adds 0x00102F00)
-        private const uint REG_STRENGTH = 0x2E80004A; // 0x00 = Off, 0xFF = Low/Med/High
-        private const uint REG_ENABLE   = 0x2E80008C; // bit 6 (0x40): 0 = Off, 1 = On
-        private const uint REG_GAIN_LO  = 0x2E800078; // bits 7:4: 0=Off, 8=Low, 11=Med, 15=High
-        private const uint REG_GAIN_HI  = 0x2E800079; // bit 0: 0
-        private const uint REG_PARAM2   = 0x2E80003E; // bits 3:0: 0=Off, 1=Low, 6=Med, 8=High
-        private const uint REG_FLOOR1   = 0x2E800087; // 0xF5 = Off/Low, 0x00 = Med/High
-        private const uint REG_FLOOR2   = 0x2E800049; // 0xF5 = Off/Low, 0x00 = Med/High
+        public const int DefaultStatusDeadlineMs = 4500;
+        public const int DefaultSetDeadlineMs    = 8500;
+        public const int RollbackDeadlineMs      = 2500;
 
-        // Read-only signature registers (always 0xFF in every LD mode on MT9800 G Pro 27i)
-        private const uint REG_SIG_48   = 0x2E800048;
-        private const uint REG_SIG_B0   = 0x2E8000B0;
+        public int RollbackBudgetMs = RollbackDeadlineMs;
+        public int PostRollbackMeasureBudgetMs = 1500;
 
-        private static readonly object LocalLock = new object();
+        private readonly IBufferPrimer primer;
+        private readonly FirmwareFingerprint[] allowedFingerprints;
+        private readonly bool allowUnknownFirmware;
+        private readonly Action<int> sleep;
+        private FirmwareGateResult cachedGate;
 
-        private static IDdcSession OpenBestSession()
+        public DimmingEngine(
+            IBufferPrimer primer,
+            FirmwareFingerprint[] allowedFingerprints,
+            bool allowUnknownFirmware,
+            Action<int> sleepOverride)
         {
-            string amdDiag, nvDiag;
-
-            IDdcSession session = AmdAdlSession.TryOpen(out amdDiag);
-            if (session != null) return session;
-
-            session = NvidiaNvapiSession.TryOpen(out nvDiag);
-            if (session != null) return session;
-
-            throw new Exception("Xiaomi G Pro 27i (XMI27B2) not found.\n" + amdDiag + "\n" + nvDiag);
+            this.primer = primer ?? new AdaptiveProbeOrPrimeBufferPrimer();
+            this.allowedFingerprints = allowedFingerprints ?? new FirmwareFingerprint[0];
+            this.allowUnknownFirmware = allowUnknownFirmware;
+            this.sleep = sleepOverride ?? new Action<int>(Thread.Sleep);
         }
 
-        private static T WithSession<T>(Func<IDdcSession, T> action)
+        public FirmwareGateResult CachedGate { get { return cachedGate; } }
+        public void InvalidateGate()
         {
-            lock (LocalLock)
-            {
-                bool createdNew;
-                using (var busMutex = new Mutex(false, @"Local\XiaomiGPro27iDdcBusLock_v2", out createdNew))
-                {
-                    bool acquired = false;
-                    try
-                    {
-                        try { acquired = busMutex.WaitOne(10000); }
-                        catch (AbandonedMutexException) { acquired = true; }
-                        if (!acquired) throw new TimeoutException("Timed out waiting for monitor DDC/CI bus.");
+            cachedGate = null;
+            primer.ResetSessionState();
+        }
 
-                        using (IDdcSession session = OpenBestSession())
-                        {
-                            return action(session);
-                        }
-                    }
-                    finally
+        public bool TryReadVcp(
+            IDdcSession s, byte vcpCode, Deadline deadline, OpStats stats,
+            out ushort maxVal, out ushort curVal)
+        {
+            string unusedHex;
+            return TryReadVcp(s, vcpCode, deadline, stats, out maxVal, out curVal, out unusedHex);
+        }
+
+        public bool TryReadVcp(
+            IDdcSession s, byte vcpCode, Deadline deadline, OpStats stats,
+            out ushort maxVal, out ushort curVal, out string rawHex)
+        {
+            maxVal = 0;
+            curVal = 0;
+            rawHex = "";
+            byte[] req = DdcFrames.BuildVcpGetPayload(vcpCode);
+            byte[] reply = new byte[11];
+
+            for (int attempt = 0; !deadline.Expired; attempt++)
+            {
+                DdcCommandPolicy.CheckPayload(req);
+                if (s.WriteDdcPayload(req))
+                {
+                    sleep(attempt < 4 ? 35 : 50);
+                    Array.Clear(reply, 0, reply.Length);
+                    if (s.ReadDdcRaw(reply) && DdcFrames.IsValidVcpReply(reply, vcpCode, out maxVal, out curVal))
                     {
-                        if (acquired)
+                        rawHex = DdcFrames.FormatHex(reply, 11);
+                        sleep(15);
+                        return true;
+                    }
+                }
+                primer.NotifyTransportFault();
+                stats.ReadRetries++;
+                sleep(15);
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Reads CMD 0xCC 0x36 (panel ID string) in 16-byte chunks so DisplayPort 1.4 AUX
+        /// native 16-byte burst transfers do not truncate the 30-byte reply.
+        /// </summary>
+        public bool TryReadPanelId(IDdcSession s, Deadline deadline, OpStats stats, out string panelId)
+        {
+            string unusedHex;
+            return TryReadPanelId(s, deadline, stats, out panelId, out unusedHex);
+        }
+
+        public bool TryReadPanelId(IDdcSession s, Deadline deadline, OpStats stats, out string panelId, out string rawHex)
+        {
+            panelId = null;
+            rawHex = "";
+            byte[] req = DdcFrames.BuildPanelIdPayload();
+            byte[] chunk1 = new byte[16];
+            byte[] chunk2 = new byte[16];
+            byte[] combined = new byte[32];
+
+            for (int attempt = 0; !deadline.Expired; attempt++)
+            {
+                DdcCommandPolicy.CheckPayload(req);
+                if (s.WriteDdcPayload(req))
+                {
+                    sleep(attempt < 4 ? 40 : 55);
+                    Array.Clear(chunk1, 0, chunk1.Length);
+                    if (s.ReadDdcRaw(chunk1) && chunk1[0] == DdcFrames.DDC_WRITE_ADDR && (chunk1[1] & 0x80) != 0)
+                    {
+                        int dlen = chunk1[1] & 0x7F;
+                        if (dlen > 0 && dlen + 3 <= 16)
                         {
-                            try { busMutex.ReleaseMutex(); } catch { }
+                            if (DdcFrames.TryParsePanelIdReply(chunk1, out panelId))
+                            {
+                                rawHex = DdcFrames.FormatHex(chunk1, dlen + 3);
+                                sleep(15);
+                                return true;
+                            }
+                        }
+                        else if (dlen > 0 && dlen + 3 <= 32)
+                        {
+                            Array.Clear(chunk2, 0, chunk2.Length);
+                            if (s.ReadDdcRaw(chunk2))
+                            {
+                                Array.Copy(chunk1, 0, combined, 0, 16);
+                                Array.Copy(chunk2, 0, combined, 16, 16);
+                                if (DdcFrames.TryParsePanelIdReply(combined, out panelId))
+                                {
+                                    rawHex = DdcFrames.FormatHex(combined, dlen + 3);
+                                    sleep(15);
+                                    return true;
+                                }
+                            }
                         }
                     }
                 }
+                primer.NotifyTransportFault();
+                stats.ReadRetries++;
+                sleep(15);
             }
+            return false;
         }
 
-        private static byte ReadReg(IDdcSession s, uint addr)
+        /// <summary>
+        /// Request-bound register read (fixes H1). Every register read in the entire codebase
+        /// passes through this method. Never throws on transport timeouts; returns false instead.
+        /// PolicyViolationException propagates immediately.
+        /// </summary>
+        public bool TryReadRegBound(
+            IDdcSession s, uint addr, Deadline deadline, OpStats stats, out byte val)
         {
-            byte[] payload = new byte[] {
-                0xCC, 0xA8,
-                (byte)((addr >> 24) & 0xFF), (byte)((addr >> 16) & 0xFF),
-                (byte)((addr >> 8) & 0xFF), (byte)(addr & 0xFF)
-            };
+            val = 0;
+            byte[] req = DdcFrames.BuildRegReadPayload(addr);
+            DdcCommandPolicy.CheckPayload(req);
             byte[] recv = new byte[8];
 
-            for (int attempt = 0; attempt < 16; attempt++)
+            for (int attempt = 0; !deadline.Expired; attempt++)
             {
-                bool wok = s.WriteDdcPayload(payload);
-                Thread.Sleep(attempt < 4 ? 22 : 35);
-                Array.Clear(recv, 0, recv.Length);
-                bool rok = wok && s.ReadDdcRaw(recv);
-                if (rok && recv[0] == 0x6E && recv[1] == 0x81)
+                if (!primer.EnsureReadyForRegRead(s, deadline, stats, sleep))
+                    return false;
+
+                if (deadline.Expired) return false;
+
+                DdcCommandPolicy.CheckPayload(req);
+                if (s.WriteDdcPayload(req))
                 {
-                    byte expectedChk = (byte)(0x6E ^ 0x50 ^ 0x81 ^ recv[2]);
-                    if (recv[3] == expectedChk)
+                    sleep(attempt < 4 ? 22 : 35);
+                    Array.Clear(recv, 0, recv.Length);
+                    if (s.ReadDdcRaw(recv))
                     {
-                        Thread.Sleep(15);
-                        return recv[2];
+                        if (DdcFrames.IsValidRegReply(recv))
+                        {
+                            val = recv[2];
+                            sleep(15);
+                            return true;
+                        }
+                        // Non-6E-81 bytes returned (dropped write on PointerNotReset or VCP-shaped frame on ReplayLastReply):
+                        // TX head is already proven non-6E-81; next loop iteration will still probe/prime cleanly.
+                    }
+                    else
+                    {
+                        primer.NotifyTransportFault();
                     }
                 }
-                Thread.Sleep(20);
+                else
+                {
+                    primer.NotifyTransportFault();
+                }
+
+                stats.ReadRetries++;
+                sleep(15);
             }
-            throw new Exception(string.Format("DDC/CI ReadReg failed for 0x{0:X8} ({1}).", addr, s.GpuVendor));
+            return false;
         }
 
-        private static void WriteRegVerified(IDdcSession s, uint addr, byte val)
+        public bool TryWriteRegVerified(
+            IDdcSession s, uint addr, byte newVal, byte preReadVal, Deadline deadline, OpStats stats)
         {
-            byte[] payload = new byte[] {
-                0xCC, 0xA7,
-                (byte)((addr >> 24) & 0xFF), (byte)((addr >> 16) & 0xFF),
-                (byte)((addr >> 8) & 0xFF), (byte)(addr & 0xFF),
-                val
-            };
+            DdcCommandPolicy.CheckWrite(addr, newVal, preReadVal);
+            byte[] req = DdcFrames.BuildRegWritePayload(addr, newVal);
+            DdcCommandPolicy.CheckPayload(req);
 
-            for (int attempt = 0; attempt < 12; attempt++)
+            for (int attempt = 0; !deadline.Expired; attempt++)
             {
-                bool wok = s.WriteDdcPayload(payload);
-                Thread.Sleep(attempt < 4 ? 22 : 35);
-                if (wok && ReadReg(s, addr) == val)
-                    return;
-                Thread.Sleep(20);
+                if (!s.WriteDdcPayload(req))
+                {
+                    primer.NotifyTransportFault();
+                    stats.WriteRetries++;
+                    sleep(15);
+                    continue;
+                }
+
+                sleep(attempt < 4 ? 22 : 35);
+                byte readBack;
+                if (TryReadRegBound(s, addr, deadline, stats, out readBack) && readBack == newVal)
+                    return true;
+
+                stats.WriteRetries++;
+                sleep(15);
             }
-            throw new Exception(string.Format("DDC/CI WriteReg failed verification for 0x{0:X8}=0x{1:X2} ({2}).", addr, val, s.GpuVendor));
+            return false;
         }
 
-        private static void WriteIfDifferent(IDdcSession s, uint addr, byte cur, byte target)
+        public FirmwareGateResult EvaluateFirmwareGate(IDdcSession s, Deadline deadline, OpStats stats)
         {
-            if (cur != target)
-                WriteRegVerified(s, addr, target);
+            ushort maxC9 = 0, c9 = 0, maxC8 = 0, c8 = 0, maxC6 = 0, c6 = 0, maxFD = 0, fd = 0;
+            string rawC9 = "";
+            bool hasC9 = TryReadVcp(s, 0xC9, deadline, stats, out maxC9, out c9, out rawC9);
+            bool hasC8 = !deadline.Expired && TryReadVcp(s, 0xC8, deadline, stats, out maxC8, out c8);
+            bool hasC6 = !deadline.Expired && TryReadVcp(s, 0xC6, deadline, stats, out maxC6, out c6);
+            bool hasFD = !deadline.Expired && TryReadVcp(s, 0xFD, deadline, stats, out maxFD, out fd);
+
+            string panelId = null;
+            string rawPanel = "";
+            bool hasPanel = !deadline.Expired && TryReadPanelId(s, deadline, stats, out panelId, out rawPanel);
+
+            byte sig48 = 0, sigB0 = 0, reg79 = 0;
+            bool hasRegs = !deadline.Expired &&
+                           TryReadRegBound(s, DdcCommandPolicy.REG_SIG_48, deadline, stats, out sig48) &&
+                           TryReadRegBound(s, DdcCommandPolicy.REG_SIG_B0, deadline, stats, out sigB0) &&
+                           TryReadRegBound(s, DdcCommandPolicy.REG_GAIN_HI, deadline, stats, out reg79);
+
+            // Mandatory non-skippable check 1: Panel string via CC 36
+            if (!hasPanel)
+            {
+                return new FirmwareGateResult(
+                    false, true, false, "",
+                    "Timed out reading panel ID (CMD 0xCC 0x36) from monitor.",
+                    panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
+            }
+            if (panelId.IndexOf(KnownFirmware.ExpectedPanelSubstring, StringComparison.Ordinal) < 0)
+            {
+                return new FirmwareGateResult(
+                    false, false, false, "",
+                    string.Format("Panel ID mismatch (observed='{0}', expected substring '{1}').",
+                        panelId, KnownFirmware.ExpectedPanelSubstring),
+                    panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
+            }
+
+            // Mandatory non-skippable check 2: Bound SC2E signature & gain-MSB sanity
+            // Note: MT9800 ReadRegByte (0x0542B0) does not disable interrupts between writing bank 0x2E
+            // and reading the register (~1-in-1,400 VSync ISR bank race at 180Hz). Re-read once on mismatch.
+            if (hasRegs && (sig48 != 0xFF || sigB0 != 0xFF || (reg79 & 0x01) != 0) && !deadline.Expired)
+            {
+                byte r48b = 0, rB0b = 0, r79b = 0;
+                if (TryReadRegBound(s, DdcCommandPolicy.REG_SIG_48, deadline, stats, out r48b) &&
+                    TryReadRegBound(s, DdcCommandPolicy.REG_SIG_B0, deadline, stats, out rB0b) &&
+                    TryReadRegBound(s, DdcCommandPolicy.REG_GAIN_HI, deadline, stats, out r79b))
+                {
+                    sig48 = r48b; sigB0 = rB0b; reg79 = r79b;
+                }
+            }
+            if (!hasRegs)
+            {
+                return new FirmwareGateResult(
+                    false, true, false, "",
+                    "Timed out reading SC2E signature registers (SC2E_48, SC2E_B0, SC2E_79).",
+                    panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
+            }
+            if (sig48 != 0xFF || sigB0 != 0xFF || (reg79 & 0x01) != 0)
+            {
+                return new FirmwareGateResult(
+                    false, false, false, "",
+                    string.Format("SC2E register signature check failed (48=0x{0:X2}, B0=0x{1:X2}, 79=0x{2:X2}; expected 48=FF, B0=FF, 79&1=0).",
+                        sig48, sigB0, reg79),
+                    panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
+            }
+
+            // Check 3: Multi-factor VCP firmware/controller fingerprint against allowlist
+            if (allowedFingerprints.Length == 0)
+            {
+                if (allowUnknownFirmware)
+                {
+                    return new FirmwareGateResult(
+                        true, false, true, "Unverified Override",
+                        "Passed panel + SC2E checks using allow_unknown_firmware override (empty allowlist).",
+                        panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
+                }
+                return new FirmwareGateResult(
+                    false, false, false, "",
+                    "Read-only mode: no verified firmware fingerprints configured in KnownFirmware.",
+                    panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
+            }
+
+            if (!hasC9 || !hasC8 || !hasC6 || !hasFD)
+            {
+                if (allowUnknownFirmware)
+                {
+                    return new FirmwareGateResult(
+                        true, false, true, "Unverified Override",
+                        "Passed panel + SC2E checks using allow_unknown_firmware override (VCP fingerprint unreadable).",
+                        panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
+                }
+                return new FirmwareGateResult(
+                    false, deadline.Expired, false, "",
+                    string.Format("Could not read VCP firmware fingerprint (C9={0}, C8={1}, C6={2}, FD={3}).",
+                        hasC9 ? "ok" : "fail", hasC8 ? "ok" : "fail", hasC6 ? "ok" : "fail", hasFD ? "ok" : "fail"),
+                    panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
+            }
+
+            for (int i = 0; i < allowedFingerprints.Length; i++)
+            {
+                var fp = allowedFingerprints[i];
+                if (panelId.IndexOf(fp.PanelIdSubstring, StringComparison.Ordinal) >= 0 &&
+                    c9 == fp.ExpectedVcpC9 &&
+                    c8 == fp.ExpectedVcpC8 &&
+                    c6 == fp.ExpectedVcpC6 &&
+                    fd == fp.ExpectedVcpFD)
+                {
+                    return new FirmwareGateResult(
+                        true, false, false, fp.Name, "Verified (" + fp.Name + ").",
+                        panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
+                }
+            }
+
+            if (allowUnknownFirmware)
+            {
+                return new FirmwareGateResult(
+                    true, false, true, "Unverified Override",
+                    string.Format("Unverified firmware override active (observed C9=0x{0:X4} C8=0x{1:X4} C6=0x{2:X4} FD=0x{3:X4}).",
+                        c9, c8, c6, fd),
+                    panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
+            }
+
+            return new FirmwareGateResult(
+                false, false, false, "",
+                string.Format("Firmware fingerprint mismatch (observed C9=0x{0:X4} C8=0x{1:X4} C6=0x{2:X4} FD=0x{3:X4}). Refusing writes for safety.",
+                    c9, c8, c6, fd),
+                panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
         }
 
-        private static void VerifyHardwareSignature(IDdcSession s)
+        public static DimmingState DecodeState(byte r4a, byte r8c, byte r78, byte r79, byte r3e, byte r87, byte r49)
         {
-            // Safety guardrail: confirm read-only MT9800 SC2E signature before ever issuing a write.
-            byte sig48 = ReadReg(s, REG_SIG_48);
-            byte sigB0 = ReadReg(s, REG_SIG_B0);
-            if (sig48 != 0xFF || sigB0 != 0xFF)
+            if (r4a == 0x00 && (r8c & 0x40) == 0 && (r78 & 0xF0) == 0x00 &&
+                (r79 & 0x01) == 0 && (r3e & 0x0F) == 0x00 && r87 == 0xF5 && r49 == 0xF5)
             {
-                throw new Exception(string.Format(
-                    "Hardware signature mismatch (SC2E_48=0x{0:X2}, SC2E_B0=0x{1:X2}, expected 0xFF/0xFF). Aborting write for monitor safety.",
-                    sig48, sigB0));
+                return DimmingState.Off;
             }
+
+            if (r4a == 0xFF && (r8c & 0x40) != 0 && r87 == r49)
+            {
+                int gain = ((r79 & 1) << 4) | (r78 >> 4);
+                int p2 = r3e & 0x0F;
+                if (gain == 15 && p2 == 8 && r87 == 0x00) return DimmingState.High;
+                if (gain == 11 && p2 == 6 && r87 == 0x00) return DimmingState.Medium;
+                if (gain == 8 && p2 == 1 && r87 == 0xF5) return DimmingState.Low;
+            }
+
+            return DimmingState.Unknown;
         }
 
-        private static DimmingSnapshot ReadSnapshotInternal(IDdcSession s)
+        /// <summary>
+        /// Confirms a register value via 2 consecutive agreeing bound reads to defeat the
+        /// ~1-in-1,400 MT9800 180Hz VSync ISR bank-switch race in firmware ReadRegByte (0x0542B0).
+        /// </summary>
+        private bool TryReadRegConsensus(
+            IDdcSession s, uint addr, byte firstVal, Deadline deadline, OpStats stats, out byte agreedVal)
         {
-            var snap = new DimmingSnapshot
+            agreedVal = firstVal;
+            byte prev = firstVal;
+            for (int i = 0; i < 4 && !deadline.Expired; i++)
             {
-                GpuVendor = s.GpuVendor,
-                Connector = s.Connector,
-                R4A = ReadReg(s, REG_STRENGTH),
-                R8C = ReadReg(s, REG_ENABLE),
-                R78 = ReadReg(s, REG_GAIN_LO),
-                R79 = ReadReg(s, REG_GAIN_HI),
-                R3E = ReadReg(s, REG_PARAM2),
-                R87 = ReadReg(s, REG_FLOOR1),
-                R49 = ReadReg(s, REG_FLOOR2)
-            };
+                byte cur;
+                if (!TryReadRegBound(s, addr, deadline, stats, out cur))
+                    return false;
+                if (cur == prev)
+                {
+                    agreedVal = cur;
+                    return true;
+                }
+                prev = cur;
+            }
+            return false;
+        }
 
-            if (snap.R4A == 0x00 && (snap.R8C & 0x40) == 0)
+        private bool TryReadSnapshotRaw(IDdcSession s, Deadline deadline, OpStats stats, out DimmingSnapshot snap)
+        {
+            snap = null;
+            byte r4a, r8c, r78, r79, r3e, r87, r49;
+            if (!TryReadRegBound(s, DdcCommandPolicy.REG_STRENGTH, deadline, stats, out r4a) ||
+                !TryReadRegBound(s, DdcCommandPolicy.REG_ENABLE,   deadline, stats, out r8c) ||
+                !TryReadRegBound(s, DdcCommandPolicy.REG_GAIN_LO,  deadline, stats, out r78) ||
+                !TryReadRegBound(s, DdcCommandPolicy.REG_GAIN_HI,  deadline, stats, out r79) ||
+                !TryReadRegBound(s, DdcCommandPolicy.REG_PARAM2,   deadline, stats, out r3e) ||
+                !TryReadRegBound(s, DdcCommandPolicy.REG_FLOOR1,   deadline, stats, out r87) ||
+                !TryReadRegBound(s, DdcCommandPolicy.REG_FLOOR2,   deadline, stats, out r49))
             {
-                snap.State = DimmingState.Off;
+                return false;
             }
-            else if (snap.R4A == 0xFF && (snap.R8C & 0x40) != 0)
+
+            DimmingState state = DecodeState(r4a, r8c, r78, r79, r3e, r87, r49);
+            snap = new DimmingSnapshot(state, s.GpuVendor, s.Connector, r4a, r8c, r78, r79, r3e, r87, r49);
+            return true;
+        }
+
+        public bool TryReadSnapshot(IDdcSession s, Deadline deadline, OpStats stats, out DimmingSnapshot snap)
+        {
+            if (!TryReadSnapshotRaw(s, deadline, stats, out snap))
+                return false;
+
+            // If a single 1-in-1,400 MT9800 VSync ISR bank-switch glitch produced an inconsistent
+            // Unknown snapshot (e.g. 4A=2E), re-read once cleanly (0 ms overhead in healthy reads).
+            if (snap.State == DimmingState.Unknown && !deadline.Expired)
             {
-                int gain = ((snap.R79 & 1) << 4) | (snap.R78 >> 4);
-                int p2 = snap.R3E & 0x0F;
-                if (gain == 15 && p2 == 8 && snap.R87 == 0x00) snap.State = DimmingState.High;
-                else if (gain == 11 && p2 == 6 && snap.R87 == 0x00) snap.State = DimmingState.Medium;
-                else if (gain == 8 && p2 == 1 && snap.R87 == 0xF5) snap.State = DimmingState.Low;
-                else snap.State = DimmingState.Unknown;
+                DimmingSnapshot retrySnap;
+                if (TryReadSnapshotRaw(s, deadline, stats, out retrySnap) && retrySnap.State != DimmingState.Unknown)
+                {
+                    snap = retrySnap;
+                }
             }
-            else
-            {
-                snap.State = DimmingState.Unknown;
-            }
+            return true;
+        }
+
+        public DimmingSnapshot ReadSnapshot(IDdcSession s, Deadline deadline, OpStats stats)
+        {
+            DimmingSnapshot snap;
+            if (!TryReadSnapshot(s, deadline, stats, out snap))
+                throw new DdcTimeoutException("Timed out reading Xiaomi G Pro 27i SC2E status registers.");
             return snap;
         }
 
-        private static DimmingSnapshot SetModeInternal(IDdcSession s, DimmingState target)
+        public DimmingSnapshot SetMode(IDdcSession s, DimmingState target, Deadline deadline, OpStats stats)
+        {
+            return SetModeInternal(s, target, null, deadline, stats);
+        }
+
+        private DimmingSnapshot SetModeInternal(
+            IDdcSession s, DimmingState target, DimmingSnapshot preReadOrNull, Deadline deadline, OpStats stats)
         {
             byte strength;
             bool enable;
@@ -833,63 +1106,465 @@ namespace XiaomiDimming
                     throw new ArgumentException("Unsupported dimming mode: " + target);
             }
 
-            VerifyHardwareSignature(s);
-
-            byte r8c = ReadReg(s, REG_ENABLE);
-            byte r78 = ReadReg(s, REG_GAIN_LO);
-            byte r79 = ReadReg(s, REG_GAIN_HI);
-            byte r3e = ReadReg(s, REG_PARAM2);
-
-            byte t8c = enable ? (byte)(r8c | 0x40) : (byte)(r8c & 0xBF);
-            byte t78 = (byte)((r78 & 0x0F) | gainNibble);
-            byte t79 = (byte)(r79 & 0xFE);
-            byte t3e = (byte)((r3e & 0xF0) | param2);
-
-            WriteRegVerified(s, REG_STRENGTH, strength);
-            WriteIfDifferent(s, REG_ENABLE,  r8c, t8c);
-            WriteIfDifferent(s, REG_GAIN_LO, r78, t78);
-            WriteIfDifferent(s, REG_GAIN_HI, r79, t79);
-            WriteIfDifferent(s, REG_PARAM2,  r3e, t3e);
-            WriteRegVerified(s, REG_FLOOR1,  floor);
-            WriteRegVerified(s, REG_FLOOR2,  floor);
-
-            return new DimmingSnapshot
+            // 1. Evaluate firmware gate before any write (cached per session once passed)
+            if (cachedGate == null || !cachedGate.Passed)
             {
-                State = target,
-                GpuVendor = s.GpuVendor,
-                Connector = s.Connector,
-                R4A = strength,
-                R8C = t8c,
-                R78 = t78,
-                R79 = t79,
-                R3E = t3e,
-                R87 = floor,
-                R49 = floor
+                cachedGate = EvaluateFirmwareGate(s, deadline, stats);
+            }
+            if (!cachedGate.Passed)
+            {
+                if (cachedGate.TimedOut)
+                    throw new DdcTimeoutException(cachedGate.Reason);
+                throw new FirmwareNotVerifiedException(cachedGate.Reason, cachedGate);
+            }
+
+            // 2. Bound-read all 7 pre-state registers (reuse snapshot if Toggle already measured it)
+            DimmingSnapshot pre = preReadOrNull ?? ReadSnapshot(s, deadline, stats);
+
+            byte[] preVals = new byte[] { pre.R4A, pre.R8C, pre.R78, pre.R79, pre.R3E, pre.R87, pre.R49 };
+            uint[] addrs   = new uint[]
+            {
+                DdcCommandPolicy.REG_STRENGTH,
+                DdcCommandPolicy.REG_ENABLE,
+                DdcCommandPolicy.REG_GAIN_LO,
+                DdcCommandPolicy.REG_GAIN_HI,
+                DdcCommandPolicy.REG_PARAM2,
+                DdcCommandPolicy.REG_FLOOR1,
+                DdcCommandPolicy.REG_FLOOR2
             };
+
+            byte[] tgtVals = new byte[]
+            {
+                strength,
+                enable ? (byte)(preVals[1] | 0x40) : (byte)(preVals[1] & 0xBF),
+                (byte)((preVals[2] & 0x0F) | gainNibble),
+                (byte)(preVals[3] & 0xFE),
+                (byte)((preVals[4] & 0xF0) | param2),
+                floor,
+                floor
+            };
+
+            // 2b. VSync ISR bank-race consensus guard for every masked RMW register we plan to write:
+            //     Confirm pre-read value via 2 agreeing bound reads BEFORE computing final masked byte
+            //     so a 1-in-1,400 MT9800 ReadRegByte ISR bank switch can never corrupt unrelated bits.
+            int[] maskedIndices = new int[] { 1, 2, 3, 4 };
+            for (int k = 0; k < maskedIndices.Length; k++)
+            {
+                int idx = maskedIndices[k];
+                if (preVals[idx] == tgtVals[idx]) continue;
+
+                byte confirmed;
+                if (!TryReadRegConsensus(s, addrs[idx], preVals[idx], deadline, stats, out confirmed))
+                    throw new DdcTimeoutException(string.Format("Timed out confirming masked pre-read consensus for 0x{0:X8}.", addrs[idx]));
+
+                preVals[idx] = confirmed;
+                if (idx == 1) tgtVals[1] = enable ? (byte)(confirmed | 0x40) : (byte)(confirmed & 0xBF);
+                else if (idx == 2) tgtVals[2] = (byte)((confirmed & 0x0F) | gainNibble);
+                else if (idx == 3) tgtVals[3] = (byte)(confirmed & 0xFE);
+                else if (idx == 4) tgtVals[4] = (byte)((confirmed & 0xF0) | param2);
+            }
+
+            // Pre-validate every intended write against DdcCommandPolicy BEFORE touching hardware
+            for (int i = 0; i < addrs.Length; i++)
+            {
+                if (preVals[i] != tgtVals[i])
+                    DdcCommandPolicy.CheckWrite(addrs[i], tgtVals[i], preVals[i]);
+            }
+
+            // 3. Apply changed registers transactionally, tracking verified values
+            byte[] verifiedVals = new byte[7];
+            Array.Copy(preVals, verifiedVals, 7);
+            var modifiedIndices = new List<int>();
+
+            for (int i = 0; i < addrs.Length; i++)
+            {
+                if (preVals[i] == tgtVals[i]) continue;
+
+                if (!TryWriteRegVerified(s, addrs[i], tgtVals[i], preVals[i], deadline, stats))
+                {
+                    // 4. Best-effort rollback within a dedicated rollback deadline:
+                    //    First restore confirmed-modified registers (in reverse order), then check if
+                    //    the failing register actually landed on hardware before attempting to restore it.
+                    var rbDeadline = new Deadline(RollbackBudgetMs);
+                    for (int m = modifiedIndices.Count - 1; m >= 0 && !rbDeadline.Expired; m--)
+                    {
+                        int idx = modifiedIndices[m];
+                        int sliceMs = Math.Max(15, rbDeadline.RemainingMs / (m + 1));
+                        var regRbDeadline = new Deadline(sliceMs);
+                        try
+                        {
+                            TryWriteRegVerified(s, addrs[idx], preVals[idx], tgtVals[idx], regRbDeadline, stats);
+                        }
+                        catch (PolicyViolationException)
+                        {
+                            // Should never happen when restoring exact pre-read value
+                        }
+                    }
+
+                    if (!rbDeadline.Expired)
+                    {
+                        byte failedCur;
+                        if (TryReadRegBound(s, addrs[i], rbDeadline, stats, out failedCur) && failedCur != preVals[i])
+                        {
+                            try
+                            {
+                                TryWriteRegVerified(s, addrs[i], preVals[i], failedCur, rbDeadline, stats);
+                            }
+                            catch (PolicyViolationException) { }
+                        }
+                    }
+
+                    // Measure actual resulting hardware state if link is still alive
+                    DimmingSnapshot measured;
+                    var measDeadline = new Deadline(PostRollbackMeasureBudgetMs);
+                    if (TryReadSnapshot(s, measDeadline, stats, out measured))
+                    {
+                        if (measured.State == pre.State)
+                        {
+                            throw new DdcTimeoutException(string.Format(
+                                "Write failed on 0x{0:X8}; rolled back cleanly to {1} [{2}].",
+                                addrs[i], measured.State, measured.FormatRegisters()));
+                        }
+                        if (measured.State == target)
+                        {
+                            return measured;
+                        }
+                        throw new PartialStateException(string.Format(
+                            "Write failed on 0x{0:X8} and rollback left partial state ({1}) [{2}].",
+                            addrs[i], measured.State, measured.FormatRegisters()), measured);
+                    }
+
+                    throw new PartialStateException(string.Format(
+                        "Write failed on 0x{0:X8} and monitor became unreachable during rollback/verification.",
+                        addrs[i]), null);
+                }
+
+                verifiedVals[i] = tgtVals[i];
+                modifiedIndices.Add(i);
+            }
+
+            // Return strictly verified/measured values (never unverified targets)
+            DimmingState verifiedState = DecodeState(
+                verifiedVals[0], verifiedVals[1], verifiedVals[2], verifiedVals[3],
+                verifiedVals[4], verifiedVals[5], verifiedVals[6]);
+
+            return new DimmingSnapshot(
+                verifiedState, s.GpuVendor, s.Connector,
+                verifiedVals[0], verifiedVals[1], verifiedVals[2], verifiedVals[3],
+                verifiedVals[4], verifiedVals[5], verifiedVals[6]);
         }
 
-        public static DimmingSnapshot GetStatus()
-        {
-            return WithSession(ReadSnapshotInternal);
-        }
-
-        public static DimmingSnapshot SetMode(DimmingState mode)
-        {
-            return WithSession(s => SetModeInternal(s, mode));
-        }
-
-        public static DimmingSnapshot Toggle(DimmingState onTarget)
+        public DimmingSnapshot Toggle(IDdcSession s, DimmingState onTarget, Deadline deadline, OpStats stats)
         {
             if (onTarget != DimmingState.High && onTarget != DimmingState.Medium && onTarget != DimmingState.Low)
                 onTarget = DimmingState.High;
 
-            return WithSession(s =>
+            // Evaluate gate before pre-read if uncached so read-only refusal happens fast with zero wasted reads
+            if (cachedGate == null || !cachedGate.Passed)
             {
-                byte r4a = ReadReg(s, REG_STRENGTH);
-                byte r8c = ReadReg(s, REG_ENABLE);
-                bool currentlyOn = (r4a != 0x00) && ((r8c & 0x40) != 0);
-                return SetModeInternal(s, currentlyOn ? DimmingState.Off : onTarget);
+                cachedGate = EvaluateFirmwareGate(s, deadline, stats);
+            }
+            if (!cachedGate.Passed)
+            {
+                if (cachedGate.TimedOut)
+                    throw new DdcTimeoutException(cachedGate.Reason);
+                throw new FirmwareNotVerifiedException(cachedGate.Reason, cachedGate);
+            }
+
+            // Read all 7 registers ONCE and pass straight into SetModeInternal (eliminates duplicate 4A/8C reads)
+            DimmingSnapshot pre = ReadSnapshot(s, deadline, stats);
+            bool currentlyOn = (pre.R4A != 0x00) && ((pre.R8C & 0x40) != 0);
+            return SetModeInternal(s, currentlyOn ? DimmingState.Off : onTarget, pre, deadline, stats);
+        }
+    }
+
+    // =========================================================================
+    // Persistent Session Manager (Fixes M5, part of H3/H4/M2)
+    // =========================================================================
+    internal sealed class SessionManager : IDisposable
+    {
+        public const int BusMutexWaitMs = 10000; // Must exceed DefaultSetDeadlineMs (8500ms)
+        public const int MaxConsecutiveTransportFailures = 3;
+
+        private readonly object sync = new object();
+        private readonly Func<IDdcSession> sessionFactory;
+        private readonly Func<bool, DimmingEngine> engineFactory;
+        private readonly bool useCrossProcessMutex;
+        private readonly DiagnosticsLog log;
+
+        private IDdcSession activeSession;
+        private DimmingEngine activeEngine;
+        private bool allowUnknownFirmware;
+        private int consecutiveTransportFailures;
+        private bool disposed;
+
+        public int SessionOpenCount { get; private set; }
+        public FirmwareGateResult LastGateResult { get; private set; }
+
+        public SessionManager(
+            Func<IDdcSession> sessionFactory,
+            Func<bool, DimmingEngine> engineFactory,
+            bool useCrossProcessMutex,
+            DiagnosticsLog log)
+        {
+            this.sessionFactory = sessionFactory;
+            this.engineFactory = engineFactory;
+            this.useCrossProcessMutex = useCrossProcessMutex;
+            this.log = log;
+        }
+
+        public void SetAllowUnknownFirmware(bool allow)
+        {
+            lock (sync)
+            {
+                if (allowUnknownFirmware == allow) return;
+                allowUnknownFirmware = allow;
+                CloseSessionLocked("allow_unknown_firmware changed to " + allow);
+            }
+        }
+
+        public void Invalidate(string reason)
+        {
+            lock (sync)
+            {
+                CloseSessionLocked(reason ?? "manual invalidation");
+            }
+        }
+
+        private void CloseSessionLocked(string reason)
+        {
+            if (activeSession != null)
+            {
+                if (log != null) log.Info("Closing DDC session (" + reason + ").");
+                try { activeSession.Dispose(); } catch { }
+                activeSession = null;
+            }
+            activeEngine = null;
+            consecutiveTransportFailures = 0;
+        }
+
+        private void EnsureSessionLocked()
+        {
+            if (disposed)
+                throw new ObjectDisposedException("SessionManager");
+
+            if (activeSession == null)
+            {
+                activeSession = sessionFactory();
+                activeEngine = engineFactory(allowUnknownFirmware);
+                SessionOpenCount++;
+                consecutiveTransportFailures = 0;
+                if (log != null)
+                {
+                    log.Info(string.Format("Opened DDC session #{0}: {1} ({2}).",
+                        SessionOpenCount, activeSession.GpuVendor, activeSession.Connector));
+                }
+            }
+        }
+
+        private OperationResult Execute(string opName, int deadlineMs, Func<IDdcSession, DimmingEngine, Deadline, OpStats, DimmingSnapshot> body)
+        {
+            var stats = new OpStats();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string vendor = "";
+            string conn = "";
+            FirmwareGateResult gate = null;
+
+            lock (sync)
+            {
+                Mutex busMutex = null;
+                bool acquired = false;
+                try
+                {
+                    if (useCrossProcessMutex)
+                    {
+                        bool createdNew;
+                        busMutex = new Mutex(false, @"Local\XiaomiGPro27iDdcBusLock_v2", out createdNew);
+                        try { acquired = busMutex.WaitOne(BusMutexWaitMs); }
+                        catch (AbandonedMutexException) { acquired = true; }
+                        if (!acquired)
+                            throw new DdcTimeoutException("Timed out waiting for monitor DDC/CI bus mutex.");
+                    }
+
+                    EnsureSessionLocked();
+                    vendor = activeSession.GpuVendor;
+                    conn = activeSession.Connector;
+
+                    var deadline = new Deadline(deadlineMs);
+                    DimmingSnapshot snap = body(activeSession, activeEngine, deadline, stats);
+
+                    gate = activeEngine.CachedGate;
+                    if (gate != null) LastGateResult = gate;
+                    consecutiveTransportFailures = 0;
+
+                    sw.Stop();
+                    stats.ElapsedMs = sw.ElapsedMilliseconds;
+                    OperationResult okRes = OperationResult.Ok(snap, gate, stats);
+                    if (log != null) log.LogOperationResult(opName, okRes);
+                    return okRes;
+                }
+                catch (Exception ex)
+                {
+                    if (activeEngine != null && activeEngine.CachedGate != null)
+                    {
+                        gate = activeEngine.CachedGate;
+                        LastGateResult = gate;
+                    }
+
+                    if (ex is MonitorNotFoundException)
+                    {
+                        CloseSessionLocked("monitor not found");
+                    }
+                    else if (ex is DdcTimeoutException || ex is DdcProtocolException || ex is PartialStateException)
+                    {
+                        consecutiveTransportFailures++;
+                        if (consecutiveTransportFailures >= MaxConsecutiveTransportFailures)
+                        {
+                            CloseSessionLocked("3 consecutive transport failures");
+                        }
+                    }
+
+                    sw.Stop();
+                    stats.ElapsedMs = sw.ElapsedMilliseconds;
+                    OperationResult errRes = OperationResult.FromException(ex, vendor, conn, gate, stats);
+                    if (log != null) log.LogOperationResult(opName, errRes);
+                    return errRes;
+                }
+                finally
+                {
+                    if (busMutex != null)
+                    {
+                        if (acquired) { try { busMutex.ReleaseMutex(); } catch { } }
+                        busMutex.Dispose();
+                    }
+                }
+            }
+        }
+
+        public OperationResult GetStatus()
+        {
+            return Execute("status", DimmingEngine.DefaultStatusDeadlineMs,
+                (s, eng, dl, st) => eng.ReadSnapshot(s, dl, st));
+        }
+
+        public OperationResult SetMode(DimmingState mode)
+        {
+            return Execute("set:" + mode, DimmingEngine.DefaultSetDeadlineMs,
+                (s, eng, dl, st) => eng.SetMode(s, mode, dl, st));
+        }
+
+        public OperationResult Toggle(DimmingState onTarget)
+        {
+            return Execute("toggle:" + onTarget, DimmingEngine.DefaultSetDeadlineMs,
+                (s, eng, dl, st) => eng.Toggle(s, onTarget, dl, st));
+        }
+
+        public OperationResult ProbeReadOnly()
+        {
+            FirmwareGateResult probedGate = null;
+            OperationResult res = Execute("probe", DimmingEngine.DefaultSetDeadlineMs, (s, eng, dl, st) =>
+            {
+                probedGate = eng.EvaluateFirmwareGate(s, dl, st);
+                LastGateResult = probedGate;
+                return eng.ReadSnapshot(s, dl, st);
             });
+            if (probedGate != null && res.GateResult == null)
+            {
+                return new OperationResult(
+                    res.Success, res.State, res.Snapshot, probedGate,
+                    res.ErrorKind, res.ShortReason, res.Message,
+                    res.GpuVendor, res.Connector, res.Stats);
+            }
+            return res;
+        }
+
+        public void Dispose()
+        {
+            lock (sync)
+            {
+                if (disposed) return;
+                disposed = true;
+                CloseSessionLocked("shutdown");
+            }
+        }
+    }
+
+    // =========================================================================
+    // Unified Xiaomi G Pro 27i SC2E Local Dimming Controller (AMD + NVIDIA)
+    // =========================================================================
+    public static class XiaomiMonitorController
+    {
+        public static readonly DiagnosticsLog Log = DiagnosticsLog.CreateDefault();
+
+        private static readonly SessionManager Manager = new SessionManager(
+            OpenBestSession,
+            allowUnknown => new DimmingEngine(
+                new AdaptiveProbeOrPrimeBufferPrimer(),
+                KnownFirmware.VerifiedProfiles,
+                allowUnknown,
+                null),
+            true,
+            Log);
+
+        private static IDdcSession OpenBestSession()
+        {
+            string amdDiag, nvDiag;
+
+            IDdcSession session = AmdAdlSession.TryOpen(out amdDiag);
+            if (session != null) return session;
+
+            session = NvidiaNvapiSession.TryOpen(out nvDiag);
+            if (session != null) return session;
+
+            throw new MonitorNotFoundException(
+                "Xiaomi G Pro 27i (XMI27B2) not found. Supported: AMD (ADL) and NVIDIA (NVAPI, experimental). Intel graphics are not supported.\n"
+                + amdDiag + "\n" + nvDiag);
+        }
+
+        public static void SetAllowUnknownFirmware(bool allow)
+        {
+            Manager.SetAllowUnknownFirmware(allow);
+        }
+
+        public static void InvalidateSession(string reason)
+        {
+            Manager.Invalidate(reason);
+        }
+
+        public static FirmwareGateResult LastGateResult
+        {
+            get { return Manager.LastGateResult; }
+        }
+
+        public static void Shutdown()
+        {
+            Manager.Dispose();
+        }
+
+        public static OperationResult GetStatusResult() { return Manager.GetStatus(); }
+        public static OperationResult SetModeResult(DimmingState mode) { return Manager.SetMode(mode); }
+        public static OperationResult ToggleResult(DimmingState onTarget) { return Manager.Toggle(onTarget); }
+        public static OperationResult ProbeResult() { return Manager.ProbeReadOnly(); }
+
+        public static DimmingSnapshot GetStatus()
+        {
+            OperationResult res = Manager.GetStatus();
+            if (!res.Success) throw new Exception(res.Message);
+            return res.Snapshot;
+        }
+
+        public static DimmingSnapshot SetMode(DimmingState mode)
+        {
+            OperationResult res = Manager.SetMode(mode);
+            if (!res.Success) throw new Exception(res.Message);
+            return res.Snapshot;
+        }
+
+        public static DimmingSnapshot Toggle(DimmingState onTarget)
+        {
+            OperationResult res = Manager.Toggle(onTarget);
+            if (!res.Success) throw new Exception(res.Message);
+            return res.Snapshot;
         }
     }
 }

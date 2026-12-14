@@ -6,12 +6,6 @@ using System.Windows.Forms;
 
 namespace XiaomiDimming
 {
-    public enum ThemeMode
-    {
-        Dark,
-        Light
-    }
-
     public sealed class ThemePalette
     {
         public bool IsDark;

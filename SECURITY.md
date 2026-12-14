@@ -1,0 +1,77 @@
+# Security & Hardware Safety Model
+
+> **Honest disclosure:** This project was **self-reviewed** (not audited by an independent third-party security firm). All source code is plain C# in [`src/`](src/) so you can inspect every line and compile it yourself.
+
+---
+
+## 1. Threat Model & Scope
+
+`XiaomiDimming` is a local, offline Windows user-mode utility that controls Mini LED Local Dimming on one specific monitor model (**Xiaomi G Pro 27i**, EDID `XMI27B2`) over DDC/CI.
+
+Because it writes undocumented MediaTek/MStar scaler registers over DDC/CI, the primary safety risks are:
+1. Sending vendor commands to the **wrong monitor** or an **incompatible firmware revision**.
+2. Sending an unsafe DDC/CI command or pre-shifted register address that **stalls the monitor MCU** or **corrupts EEPROM/OSD state**.
+3. Corrupting unrelated hardware bits due to **stale DDC/CI replies** over lossy DisplayPort AUX links.
+4. Standard Windows host risks: **DLL search-order hijacking**, **anti-cheat conflicts**, or **supply-chain tampering**.
+
+---
+
+## 2. Non-Bypassable Command Allowlist (`DdcCommandPolicy`)
+
+Every outgoing I2C address and DDC/CI payload passes through `DdcCommandPolicy` in [`src/Protocol.cs`](src/Protocol.cs), which throws `PolicyViolationException` on any violation. Automated tests in [`tests/SelfTests.cs`](tests/SelfTests.cs) assert every allow and deny rule.
+
+### Permitted Commands ONLY
+| I2C / Command | Direction | Purpose |
+|---|---|---|
+| I2C `0x6E` / `0x6F` (7-bit `0x37`) | Read / Write | Standard VESA DDC/CI channel only |
+| VCP Get (`0x01`) for `0x10`, `0xC6`, `0xC8`, `0xC9`, `0xDF`, `0xFD` | Read-only | Buffer priming & hardware/firmware identity |
+| `CMD 0xCC 0x36` | Read-only | Scaler/panel ID string (`MST9U5_PanelCMIM236HGJ_L21`) |
+| `CMD 0xCC 0xA8 <addr>` | Read-only | Window-relative `SC2E` register reads (`4A, 8C, 78, 79, 3E, 87, 49, 48, B0`) |
+| `CMD 0xCC 0xA7 <addr> <val>` | Volatile write | Only the 7 Local Dimming registers below, with masked RMW verification |
+
+### Strictly Permitted Write Masks (`CC A7`)
+- `0x2E80004A`: only `0x00` or `0xFF`
+- `0x2E80008C`: only bit 6 (`0x40`) may differ from pre-read value
+- `0x2E800078`: low nibble must match pre-read value; high nibble must be in `{0x00, 0x80, 0xB0, 0xF0}`
+- `0x2E800079`: upper 7 bits must match pre-read value; bit 0 must be `0`
+- `0x2E80003E`: high nibble must match pre-read value; low nibble must be in `{0x00, 0x01, 0x06, 0x08}`
+- `0x2E800087`, `0x2E800049`: only `0xF5` or `0x00`
+
+### Explicitly Forbidden (Never Emitted)
+- **Any VCP Set (`0x03 ...`)**, especially VCP `0xDC` and `0xD6` (known on Xiaomi firmware to corrupt EEPROM and lock the OSD joystick).
+- **`CMD 0xCC 0x30`** (factory solid-black test pattern that locks the OSD joystick).
+- **`CMD 0xCC 0x54`** and all AlignControl Table #2/#3 commands (overwrite `UserPref` / force Brightness=100).
+- **Opcode `0xFB`** and any non-DDC I2C address, especially **`0x92` (MStar ISP flash bridge)** and **`0xB2` (MStar SERDB)**.
+- **Pre-shifted `0x2E902Fxx` addresses** (firmware adds `sc_base 0x00102F00` internally; passing `0x2E902Fxx` stalls the MCU until a 5-second power unplug).
+- **Zero EEPROM / SPI Flash writes:** Every permitted `CC A7` write targets volatile scaler RAM registers only. A 5-second power unplug always restores the monitor cleanly.
+
+---
+
+## 3. Multi-Layer Hardware Guardrails
+
+1. **Strict 12-byte EDID Verification:** Both AMD and NVIDIA backends match `00 FF FF FF FF FF FF 00 61 A9 B2 27` (`XMI27B2`) before opening a session.
+2. **Request-Bound Register Reads:** Every register read runs through `TryReadRegBound` with `IBufferPrimer` (`AdaptiveProbeOrPrimeBufferPrimer` / `VcpBufferPrimer`), eliminating silent stale-reply aliasing (`0` wrong reads across `200,000` simulated reads under 30% packet drops and worst-case `ReplayLastReply`).
+3. **Multi-Factor Firmware Gate:** Before any write in a session, `EvaluateFirmwareGate` verifies:
+   - Panel string via chunked 16+16 `CMD 0xCC 0x36` (`MST9U5_PanelCMIM236HGJ_L21`, XOR checksum verified) — **never skippable**.
+   - Bound `SC2E_48 == 0xFF`, `SC2E_B0 == 0xFF`, and `(SC2E_79 & 0x01) == 0` — **never skippable**.
+   - Multi-factor VCP fingerprint (`0xC9`, `0xC8`, `0xC6`, `0xFD`) against `KnownFirmware.VerifiedProfiles`. Unmatched firmware runs in **read-only mode** unless the user explicitly sets `allow_unknown_firmware=true` in `%AppData%\XiaomiDimming\config.txt`.
+4. **VSync ISR Bank-Race Consensus Guard:** Because MT9800 firmware `ReadRegByte (0x0542B0)` does not disable interrupts around its bank-select write (~1-in-1,400 wrong-bank read at 180Hz), `SetMode` requires **2 consecutive agreeing bound reads** (`TryReadRegConsensus`) on every masked RMW register (`8C`, `78`, `79`, `3E`) before computing the write byte, and `ReadSnapshot` / `EvaluateFirmwareGate` automatically retry once on transient inconsistency.
+5. **Transactional Rollback & Deadlines:** All operations share strict `Stopwatch` deadlines. Partial failures roll back already-written registers and report the **measured** hardware state (`PartialState`, CLI exit code `6`) rather than guessing.
+
+---
+
+## 4. Windows Host & Anti-Cheat Safety
+
+- **No kernel drivers:** Pure user-mode .NET Framework 4.8 x64 binaries (`XiaomiDimming.exe` and `XiaomiDimmingCli.exe`). Zero `.sys` drivers (no `WinRing0.sys`).
+- **No process injection or input hooks:** Zero `OpenProcess`, `ReadProcessMemory`, `WriteProcessMemory`, `SetWindowsHookEx`, or screen overlays. Uses standard OS-managed `RegisterHotKey`.
+- **No network access:** Zero HTTP/socket calls, zero telemetry, zero auto-updater.
+- **Anti-DLL Hijacking:** `atiadlxx.dll` and `nvapi64.dll` are loaded exclusively via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` (`0x800`), so a malicious DLL placed next to the `.exe` in `Downloads` is ignored.
+- **Deterministic Releases & CI:** Release binaries are compiled via SDK-style `.csproj` with `<Deterministic>true</Deterministic>`, verified by dual clean builds with identical SHA-256 digests in GitHub Actions, with least-privilege permissions and build provenance attestation.
+
+> **Anti-cheat note:** Anti-cheat vendors control their own detection policies and can flag any third-party tool at any time. Use at your own discretion.
+
+---
+
+## 5. Reporting Issues
+
+If you discover a safety bug or protocol issue, please open a GitHub issue with the output of `XiaomiDimmingCli.exe probe` or the tray's **Copy Diagnostics** button (which contains no personal data).

@@ -1,9 +1,20 @@
-dist/
-*.exe
-*.pdb
-*.bin
-*.log
-*.user
-.vs/
+# Build outputs
 bin/
 obj/
+dist/
+out1/
+out2/
+*.exe
+*.dll
+*.pdb
+
+# Never accidentally commit firmware dumps or scratch files
+*.bin
+*.rom
+*.log
+
+# IDE / OS junk
+.vs/
+*.user
+Thumbs.db
+desktop.ini
