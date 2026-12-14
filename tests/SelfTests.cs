@@ -609,6 +609,7 @@ namespace XiaomiDimming
             public FaultingSession(IDdcSession inner) { this.inner = inner; }
             public string GpuVendor { get { return inner.GpuVendor; } }
             public string Connector { get { return inner.Connector; } }
+            public string EdidModel { get { return inner.EdidModel; } }
             public bool WriteDdcPayload(byte[] payload)
             {
                 if (ThrowProtocolError) throw new DdcProtocolException("Simulated bus fault");
@@ -912,6 +913,51 @@ namespace XiaomiDimming
                     fake.Regs[DdcCommandPolicy.REG_GAIN_LO]));
         }
 
+        // =====================================================================
+        // Test 20: EDID Decoder (XMI27B2 / XMIB015) & Read-Only Gate for XMIB015
+        // =====================================================================
+        private static void TestEdidModelsAndXmib015ReadOnly()
+        {
+            byte[] edid27b2 = new byte[128];
+            edid27b2[0] = 0x00; edid27b2[1] = 0xFF; edid27b2[2] = 0xFF; edid27b2[3] = 0xFF;
+            edid27b2[4] = 0xFF; edid27b2[5] = 0xFF; edid27b2[6] = 0xFF; edid27b2[7] = 0x00;
+            edid27b2[8] = 0x61; edid27b2[9] = 0xA9; edid27b2[10] = 0xB2; edid27b2[11] = 0x27;
+            Assert(EdidVerifier.FormatPnpId(edid27b2) == "XMI27B2", "Expected XMI27B2");
+            Assert(EdidVerifier.MatchSupportedModel(edid27b2) == "XMI27B2", "MatchSupportedModel XMI27B2 failed");
+
+            byte[] edidB015 = (byte[])edid27b2.Clone();
+            edidB015[10] = 0x15; edidB015[11] = 0xB0;
+            Assert(EdidVerifier.FormatPnpId(edidB015) == "XMIB015", "Expected XMIB015");
+            Assert(EdidVerifier.MatchSupportedModel(edidB015) == "XMIB015", "MatchSupportedModel XMIB015 failed");
+
+            byte[] edidOther = (byte[])edid27b2.Clone();
+            edidOther[10] = 0x99; edidOther[11] = 0x99;
+            Assert(EdidVerifier.FormatPnpId(edidOther) == "XMI9999", "Expected XMI9999 diagnostic decode");
+            Assert(EdidVerifier.MatchSupportedModel(edidOther) == null, "Unknown Xiaomi product must not match");
+
+            // XMIB015 (Redmi G Pro 27 CN) MUST allow read-only probe/status, and MUST refuse writes by default
+            // even if its VCP fingerprint & panel string match XMI27B2!
+            var fakeCn = new FakeMonitor(2001) { EdidModel = "XMIB015" };
+            var engCn = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep);
+
+            var gateCn = engCn.EvaluateFirmwareGate(fakeCn, new Deadline(3000), new OpStats());
+            Assert(!gateCn.Passed && gateCn.EdidModel == "XMIB015", "XMIB015 must fail default write gate (read-only until verified)");
+            var snapCn = engCn.ReadSnapshot(fakeCn, new Deadline(3000), new OpStats());
+            Assert(snapCn.State == DimmingState.Off, "XMIB015 read-only status must work");
+            Assert(fakeCn.RegWriteAttempts == 0, "XMIB015 probe/status must issue 0 writes");
+
+            bool blocked = false;
+            try { engCn.SetMode(fakeCn, DimmingState.High, new Deadline(3000), new OpStats()); }
+            catch (FirmwareNotVerifiedException) { blocked = true; }
+            Assert(blocked && fakeCn.RegWriteAttempts == 0, "XMIB015 writes must be blocked by default with 0 writes issued");
+
+            // With explicit allow_unknown_firmware=true escape hatch, XMIB015 can test writes (still panel+SC2E gated)
+            var engCnOverride = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, true, NoSleep);
+            var snapOverride = engCnOverride.SetMode(fakeCn, DimmingState.High, new Deadline(3000), new OpStats());
+            Assert(snapOverride.State == DimmingState.High && engCnOverride.CachedGate.UsedUnverifiedOverride,
+                "XMIB015 override mode should allow testing once panel + SC2E sanity pass");
+        }
+
         private static int Main()
         {
             Console.WriteLine("=== Xiaomi G Pro 27i SelfTests (All Phases + ISR Guard + v1.2) ===");
@@ -934,6 +980,7 @@ namespace XiaomiDimming
             RunTest("17. AppSettings AltGr-Safe Defaults & Config Persistence", TestAppSettingsRoundTrip);
             RunTest("18. MT9800 180Hz VSync ISR Bank-Race Consensus Guard", TestVsyncIsrBankRaceGuard);
             RunTest("19. WarmStatus Read-Only Pre-Warming & Burst-Write Safety", TestWarmStatusAndBurstWrite);
+            RunTest("20. EDID Decoder (XMI27B2 / XMIB015) & XMIB015 Read-Only Gate", TestEdidModelsAndXmib015ReadOnly);
 
             Console.WriteLine("------------------------------------------------------------");
             Console.WriteLine("Result: {0} passed, {1} failed", passed, failed);

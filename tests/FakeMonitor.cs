@@ -57,10 +57,12 @@ namespace XiaomiDimming
 
         public string GpuVendor { get { return "FakeGPU"; } }
         public string Connector { get { return "FakeDP"; } }
+        public string EdidModel { get; set; }
 
         public FakeMonitor(int seed)
         {
             rng = new Random(seed);
+            EdidModel = "XMI27B2";
 
             // Real Xiaomi G Pro 27i Off snapshot + signature registers
             Regs[DdcCommandPolicy.REG_STRENGTH] = 0x00;

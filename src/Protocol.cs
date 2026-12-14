@@ -644,6 +644,7 @@ namespace XiaomiDimming
     public sealed class FirmwareFingerprint
     {
         public readonly string Name;
+        public readonly string EdidModel;
         public readonly string PanelIdSubstring;
         public readonly ushort ExpectedVcpC9;
         public readonly ushort ExpectedVcpC8;
@@ -651,10 +652,11 @@ namespace XiaomiDimming
         public readonly ushort ExpectedVcpFD;
 
         public FirmwareFingerprint(
-            string name, string panelIdSubstring,
+            string name, string edidModel, string panelIdSubstring,
             ushort expectedVcpC9, ushort expectedVcpC8, ushort expectedVcpC6, ushort expectedVcpFD)
         {
             Name = name;
+            EdidModel = edidModel ?? "";
             PanelIdSubstring = panelIdSubstring;
             ExpectedVcpC9 = expectedVcpC9;
             ExpectedVcpC8 = expectedVcpC8;
@@ -677,12 +679,15 @@ namespace XiaomiDimming
         {
             new FirmwareFingerprint(
                 "Xiaomi G Pro 27i 1.0.0.7",
+                "XMI27B2",
                 ExpectedPanelSubstring,
                 0x0000, // VCP 0xC9 (unpopulated 0x0000 on 1.0.0.7; verified alongside C8/C6/FD + CC 36)
                 0x5605, // VCP 0xC8 (MediaTek/MStar controller)
                 0x45CC, // VCP 0xC6 (Application Enable Key)
                 0x0074  // VCP 0xFD (Vendor-specific code)
             )
+            // Note: Redmi G Pro 27 (CN, EDID XMIB015) is intentionally NOT in VerifiedProfiles yet;
+            // it is accepted by EdidVerifier for read-only probe/status until community probe confirms SC2E layout.
         };
     }
 
@@ -691,6 +696,7 @@ namespace XiaomiDimming
         public readonly bool Passed;
         public readonly bool TimedOut;
         public readonly bool UsedUnverifiedOverride;
+        public readonly string EdidModel;
         public readonly string MatchedProfileName;
         public readonly string Reason;
         public readonly string PanelId;
@@ -710,7 +716,7 @@ namespace XiaomiDimming
         public readonly byte Reg79;
 
         public FirmwareGateResult(
-            bool passed, bool timedOut, bool usedUnverifiedOverride, string matchedProfileName, string reason,
+            bool passed, bool timedOut, bool usedUnverifiedOverride, string edidModel, string matchedProfileName, string reason,
             string panelId, string rawPanelHex,
             bool hasC9, ushort vcpC9, string rawC9Hex,
             bool hasC8, ushort vcpC8,
@@ -721,6 +727,7 @@ namespace XiaomiDimming
             Passed = passed;
             TimedOut = timedOut;
             UsedUnverifiedOverride = usedUnverifiedOverride;
+            EdidModel = edidModel ?? "";
             MatchedProfileName = matchedProfileName ?? "";
             Reason = reason ?? "";
             PanelId = panelId ?? "";

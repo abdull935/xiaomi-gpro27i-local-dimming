@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.1] - 2026-12-15
+
+### Redmi G Pro 27 (`XMIB015`) Read-Only Support & Diagnostics
+- **Added `XMIB015` EDID detection (read-only by default):** Recognizes both `XMI27B2` (Xiaomi G Pro 27i Global) and `XMIB015` (Redmi G Pro 27 CN) so `XMIB015` owners can safely run `probe` and `status` with 0 hardware writes. Bound `KnownFirmware.VerifiedProfiles` to `EdidModel` so writes remain blocked on `XMIB015` until community probe reports confirm the register layout.
+- **Active EDID diagnostics:** `MonitorNotFound` messages on AMD ADL and NVIDIA NVAPI now list all active monitor PNP IDs detected on GPU outputs.
+- **Cleaner CLI `probe` output:** Reports the exact matched EDID model (`XMI27B2` vs `XMIB015`) in text and `--json` output and replaces console em-dashes with plain ASCII `-`.
+- **20 automated self-tests:** Added Test #20 covering `XMI27B2`/`XMIB015` EDID decoding, `XMIB015` read-only gate enforcement, and `allow_unknown_firmware` override verification.
+
 ## [1.2.0] - 2026-12-14
 
 ### Compact UI & Custom Global Hotkeys

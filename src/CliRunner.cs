@@ -214,13 +214,18 @@ namespace XiaomiDimming
             }
 
             Version ver = Assembly.GetExecutingAssembly().GetName().Version;
-            stdout.WriteLine("=== Xiaomi G Pro 27i Read-Only Probe ===");
+            var g = res.GateResult;
+            string edidLabel = (g != null && !string.IsNullOrEmpty(g.EdidModel)) ? g.EdidModel : "XMI27B2";
+            string edidDesc = edidLabel == "XMIB015"
+                ? "XMIB015 (Redmi G Pro 27 CN - 00 FF FF FF FF FF FF 00 61 A9 15 B0)"
+                : "XMI27B2 (Xiaomi G Pro 27i Global - 00 FF FF FF FF FF FF 00 61 A9 B2 27)";
+
+            stdout.WriteLine("=== Xiaomi/Redmi G Pro 27i Read-Only Probe ===");
             stdout.WriteLine("App Version : " + (ver != null ? ver.ToString() : "unknown"));
-            stdout.WriteLine("EDID Match  : XMI27B2 (00 FF FF FF FF FF FF 00 61 A9 B2 27)");
+            stdout.WriteLine("EDID Match  : " + edidDesc);
             stdout.WriteLine("GPU Vendor  : " + res.GpuVendor);
             stdout.WriteLine("Connector   : " + res.Connector);
 
-            var g = res.GateResult;
             if (g != null)
             {
                 stdout.WriteLine(string.Format("VCP 0xC9    : {0} (cur=0x{1:X4}, raw=[{2}])",
@@ -235,7 +240,7 @@ namespace XiaomiDimming
                 stdout.WriteLine(string.Format("CC 36 Raw   : [{0}]", g.RawPanelHex));
                 stdout.WriteLine(string.Format("SC2E Sig    : 48=0x{0:X2} B0=0x{1:X2} 79=0x{2:X2}",
                     g.Sig48, g.SigB0, g.Reg79));
-                stdout.WriteLine(string.Format("Gate Verdict: {0} (Profile='{1}', Override={2}) — {3}",
+                stdout.WriteLine(string.Format("Gate Verdict: {0} (Profile='{1}', Override={2}) - {3}",
                     g.Passed ? "PASS (writes permitted)" : "FAIL (read-only mode)",
                     g.MatchedProfileName, g.UsedUnverifiedOverride, g.Reason));
             }
@@ -311,6 +316,7 @@ namespace XiaomiDimming
                 var g = res.GateResult;
                 sb.Append("\"gate\":{");
                 sb.Append("\"passed\":").Append(g.Passed ? "true" : "false").Append(',');
+                sb.Append("\"edidModel\":").Append(JsonStr(g.EdidModel)).Append(',');
                 sb.Append("\"override\":").Append(g.UsedUnverifiedOverride ? "true" : "false").Append(',');
                 sb.Append("\"profile\":").Append(JsonStr(g.MatchedProfileName)).Append(',');
                 sb.Append("\"reason\":").Append(JsonStr(g.Reason)).Append(',');

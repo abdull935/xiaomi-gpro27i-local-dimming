@@ -9,6 +9,7 @@ namespace XiaomiDimming
     {
         string GpuVendor { get; }
         string Connector { get; }
+        string EdidModel { get; }
         bool WriteDdcPayload(byte[] payload);
         bool ReadDdcRaw(byte[] recvBuf);
     }
@@ -35,19 +36,45 @@ namespace XiaomiDimming
 
     internal static class EdidVerifier
     {
+        public static bool HasValidEdidHeader(byte[] edid)
+        {
+            return edid != null && edid.Length >= 128 &&
+                   edid[0] == 0x00 && edid[1] == 0xFF && edid[2] == 0xFF && edid[3] == 0xFF &&
+                   edid[4] == 0xFF && edid[5] == 0xFF && edid[6] == 0xFF && edid[7] == 0x00;
+        }
+
         /// <summary>
-        /// Strictly verifies the exact VESA EDID header + PNP ID for Xiaomi G Pro 27i (XMI27B2):
-        ///   Bytes 0..7 : 00 FF FF FF FF FF FF 00 (standard EDID header)
-        ///   Bytes 8..9 : 61 A9 ("XMI" compressed 5-bit ASCII manufacturer ID)
-        ///   Bytes 10..11: B2 27 (Product Code 0x27B2 LE -> XMI27B2)
+        /// Decodes the 7-character VESA EDID PNP ID (e.g., "XMI27B2", "XMIB015") for diagnostics.
         /// </summary>
+        public static string FormatPnpId(byte[] edid)
+        {
+            if (!HasValidEdidHeader(edid)) return null;
+            ushort mfg = (ushort)((edid[8] << 8) | edid[9]);
+            int a = (mfg >> 10) & 0x1F;
+            int b = (mfg >> 5) & 0x1F;
+            int c = mfg & 0x1F;
+            if (a < 1 || a > 26 || b < 1 || b > 26 || c < 1 || c > 26) return null;
+            ushort prod = (ushort)(edid[10] | (edid[11] << 8));
+            return string.Format("{0}{1}{2}{3:X4}", (char)('@' + a), (char)('@' + b), (char)('@' + c), prod);
+        }
+
+        /// <summary>
+        /// Strictly matches supported Xiaomi/Redmi G Pro 27i EDIDs:
+        ///   - XMI27B2: 00 FF FF FF FF FF FF 00 61 A9 B2 27 (Xiaomi G Pro 27i Global)
+        ///   - XMIB015: 00 FF FF FF FF FF FF 00 61 A9 15 B0 (Redmi G Pro 27 CN — read-only until verified)
+        /// </summary>
+        public static string MatchSupportedModel(byte[] edid)
+        {
+            if (!HasValidEdidHeader(edid)) return null;
+            if (edid[8] != 0x61 || edid[9] != 0xA9) return null; // "XMI"
+            if (edid[10] == 0xB2 && edid[11] == 0x27) return "XMI27B2";
+            if (edid[10] == 0x15 && edid[11] == 0xB0) return "XMIB015";
+            return null;
+        }
+
         public static bool IsXiaomiGPro27i(byte[] edid)
         {
-            if (edid == null || edid.Length < 128) return false;
-            return edid[0] == 0x00 && edid[1] == 0xFF && edid[2] == 0xFF && edid[3] == 0xFF &&
-                   edid[4] == 0xFF && edid[5] == 0xFF && edid[6] == 0xFF && edid[7] == 0x00 &&
-                   edid[8] == 0x61 && edid[9] == 0xA9 &&
-                   edid[10] == 0xB2 && edid[11] == 0x27;
+            return MatchSupportedModel(edid) != null;
         }
     }
 
@@ -128,6 +155,7 @@ namespace XiaomiDimming
 
         public string GpuVendor { get { return "AMD"; } }
         public string Connector { get; private set; }
+        public string EdidModel { get; private set; }
 
         private AmdAdlSession()
         {
@@ -194,6 +222,7 @@ namespace XiaomiDimming
 
                 int dSize = Marshal.SizeOf(typeof(ADLDisplayInfo));
                 int edidStructSize = Marshal.SizeOf(typeof(ADLDisplayEDIDData));
+                var seenEdids = new List<string>();
 
                 for (int a = 0; a < numAdapters; a++)
                 {
@@ -223,19 +252,26 @@ namespace XiaomiDimming
                             iReserved = new int[4]
                         };
 
-                        if (fnEdid(a, di.displayID.iDisplayLogicalIndex, ref edid) == ADL_OK &&
-                            EdidVerifier.IsXiaomiGPro27i(edid.cEDIDData))
+                        if (fnEdid(a, di.displayID.iDisplayLogicalIndex, ref edid) == ADL_OK)
                         {
-                            s.adapterIdx = a;
-                            s.dispIdx = di.displayID.iDisplayLogicalIndex;
-                            s.Connector = di.iDisplayConnector == 15 ? "DisplayPort"
-                                        : (di.iDisplayConnector == 10 ? "HDMI" : ("Port " + di.iDisplayConnector));
-                            return s;
+                            string matched = EdidVerifier.MatchSupportedModel(edid.cEDIDData);
+                            if (matched != null)
+                            {
+                                s.adapterIdx = a;
+                                s.dispIdx = di.displayID.iDisplayLogicalIndex;
+                                s.EdidModel = matched;
+                                s.Connector = di.iDisplayConnector == 15 ? "DisplayPort"
+                                            : (di.iDisplayConnector == 10 ? "HDMI" : ("Port " + di.iDisplayConnector));
+                                return s;
+                            }
+                            string pnp = EdidVerifier.FormatPnpId(edid.cEDIDData);
+                            if (pnp != null && !seenEdids.Contains(pnp)) seenEdids.Add(pnp);
                         }
                     }
                 }
 
-                diagnostic = "AMD ADL active, but Xiaomi G Pro 27i (EDID XMI27B2) not found on AMD outputs.";
+                string seenSuffix = seenEdids.Count > 0 ? (" Active EDIDs: " + string.Join(", ", seenEdids.ToArray()) + ".") : "";
+                diagnostic = "AMD ADL active, but Xiaomi/Redmi G Pro 27i (XMI27B2 / XMIB015) not found on AMD outputs." + seenSuffix;
                 s.Dispose();
                 return null;
             }
@@ -425,6 +461,7 @@ namespace XiaomiDimming
 
         public string GpuVendor { get { return "NVIDIA (Experimental)"; } }
         public string Connector { get; private set; }
+        public string EdidModel { get; private set; }
 
         private static T QueryDelegate<T>(PfnQueryInterface qi, uint id) where T : class
         {
@@ -500,6 +537,7 @@ namespace XiaomiDimming
                 }
 
                 uint edidVer3 = (3u << 16) | (uint)Marshal.SizeOf(typeof(NV_EDID_V3));
+                var seenEdids = new List<string>();
 
                 for (int g = 0; g < gpuCount; g++)
                 {
@@ -521,27 +559,34 @@ namespace XiaomiDimming
                             offset = 0
                         };
 
-                        if (s_fnGetEdid(gpus[g], mask, ref edid) == NVAPI_OK &&
-                            EdidVerifier.IsXiaomiGPro27i(edid.EDID_Data))
+                        if (s_fnGetEdid(gpus[g], mask, ref edid) == NVAPI_OK)
                         {
-                            string conn = "Digital (~EDID)";
-                            if (edid.EDID_Data[20] >= 0x80)
+                            string matched = EdidVerifier.MatchSupportedModel(edid.EDID_Data);
+                            if (matched != null)
                             {
-                                int iface = edid.EDID_Data[20] & 0x0F;
-                                if (iface == 5) conn = "DisplayPort (~EDID)";
-                                else if (iface == 2 || iface == 3) conn = "HDMI (~EDID)";
+                                string conn = "Digital (~EDID)";
+                                if (edid.EDID_Data[20] >= 0x80)
+                                {
+                                    int iface = edid.EDID_Data[20] & 0x0F;
+                                    if (iface == 5) conn = "DisplayPort (~EDID)";
+                                    else if (iface == 2 || iface == 3) conn = "HDMI (~EDID)";
+                                }
+                                return new NvidiaNvapiSession
+                                {
+                                    hPhysicalGpu = gpus[g],
+                                    displayMask = mask,
+                                    Connector = conn,
+                                    EdidModel = matched
+                                };
                             }
-                            return new NvidiaNvapiSession
-                            {
-                                hPhysicalGpu = gpus[g],
-                                displayMask = mask,
-                                Connector = conn
-                            };
+                            string pnp = EdidVerifier.FormatPnpId(edid.EDID_Data);
+                            if (pnp != null && !seenEdids.Contains(pnp)) seenEdids.Add(pnp);
                         }
                     }
                 }
 
-                diagnostic = "NVIDIA NVAPI active, but Xiaomi G Pro 27i (EDID XMI27B2) not found on active outputs.";
+                string seenSuffix = seenEdids.Count > 0 ? (" Active EDIDs: " + string.Join(", ", seenEdids.ToArray()) + ".") : "";
+                diagnostic = "NVIDIA NVAPI active, but Xiaomi/Redmi G Pro 27i (XMI27B2 / XMIB015) not found on active outputs." + seenSuffix;
                 return null;
             }
             catch (Exception ex)
@@ -876,18 +921,20 @@ namespace XiaomiDimming
                            TryReadRegBound(s, DdcCommandPolicy.REG_SIG_B0, deadline, stats, out sigB0) &&
                            TryReadRegBound(s, DdcCommandPolicy.REG_GAIN_HI, deadline, stats, out reg79);
 
+            string edidModel = s.EdidModel ?? "";
+
             // Mandatory non-skippable check 1: Panel string via CC 36
             if (!hasPanel)
             {
                 return new FirmwareGateResult(
-                    false, true, false, "",
+                    false, true, false, edidModel, "",
                     "Timed out reading panel ID (CMD 0xCC 0x36) from monitor.",
                     panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
             }
             if (panelId.IndexOf(KnownFirmware.ExpectedPanelSubstring, StringComparison.Ordinal) < 0)
             {
                 return new FirmwareGateResult(
-                    false, false, false, "",
+                    false, false, false, edidModel, "",
                     string.Format("Panel ID mismatch (observed='{0}', expected substring '{1}').",
                         panelId, KnownFirmware.ExpectedPanelSubstring),
                     panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
@@ -909,31 +956,31 @@ namespace XiaomiDimming
             if (!hasRegs)
             {
                 return new FirmwareGateResult(
-                    false, true, false, "",
+                    false, true, false, edidModel, "",
                     "Timed out reading SC2E signature registers (SC2E_48, SC2E_B0, SC2E_79).",
                     panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
             }
             if (sig48 != 0xFF || sigB0 != 0xFF || (reg79 & 0x01) != 0)
             {
                 return new FirmwareGateResult(
-                    false, false, false, "",
+                    false, false, false, edidModel, "",
                     string.Format("SC2E register signature check failed (48=0x{0:X2}, B0=0x{1:X2}, 79=0x{2:X2}; expected 48=FF, B0=FF, 79&1=0).",
                         sig48, sigB0, reg79),
                     panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
             }
 
-            // Check 3: Multi-factor VCP firmware/controller fingerprint against allowlist
+            // Check 3: Multi-factor EDID + VCP firmware/controller fingerprint against allowlist
             if (allowedFingerprints.Length == 0)
             {
                 if (allowUnknownFirmware)
                 {
                     return new FirmwareGateResult(
-                        true, false, true, "Unverified Override",
+                        true, false, true, edidModel, "Unverified Override",
                         "Passed panel + SC2E checks using allow_unknown_firmware override (empty allowlist).",
                         panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
                 }
                 return new FirmwareGateResult(
-                    false, false, false, "",
+                    false, false, false, edidModel, "",
                     "Read-only mode: no verified firmware fingerprints configured in KnownFirmware.",
                     panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
             }
@@ -943,12 +990,12 @@ namespace XiaomiDimming
                 if (allowUnknownFirmware)
                 {
                     return new FirmwareGateResult(
-                        true, false, true, "Unverified Override",
+                        true, false, true, edidModel, "Unverified Override",
                         "Passed panel + SC2E checks using allow_unknown_firmware override (VCP fingerprint unreadable).",
                         panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
                 }
                 return new FirmwareGateResult(
-                    false, deadline.Expired, false, "",
+                    false, deadline.Expired, false, edidModel, "",
                     string.Format("Could not read VCP firmware fingerprint (C9={0}, C8={1}, C6={2}, FD={3}).",
                         hasC9 ? "ok" : "fail", hasC8 ? "ok" : "fail", hasC6 ? "ok" : "fail", hasFD ? "ok" : "fail"),
                     panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
@@ -957,14 +1004,17 @@ namespace XiaomiDimming
             for (int i = 0; i < allowedFingerprints.Length; i++)
             {
                 var fp = allowedFingerprints[i];
-                if (panelId.IndexOf(fp.PanelIdSubstring, StringComparison.Ordinal) >= 0 &&
+                bool edidOk = string.IsNullOrEmpty(fp.EdidModel) ||
+                              string.Equals(edidModel, fp.EdidModel, StringComparison.OrdinalIgnoreCase);
+                if (edidOk &&
+                    panelId.IndexOf(fp.PanelIdSubstring, StringComparison.Ordinal) >= 0 &&
                     c9 == fp.ExpectedVcpC9 &&
                     c8 == fp.ExpectedVcpC8 &&
                     c6 == fp.ExpectedVcpC6 &&
                     fd == fp.ExpectedVcpFD)
                 {
                     return new FirmwareGateResult(
-                        true, false, false, fp.Name, "Verified (" + fp.Name + ").",
+                        true, false, false, edidModel, fp.Name, "Verified (" + fp.Name + ").",
                         panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
                 }
             }
@@ -972,16 +1022,16 @@ namespace XiaomiDimming
             if (allowUnknownFirmware)
             {
                 return new FirmwareGateResult(
-                    true, false, true, "Unverified Override",
-                    string.Format("Unverified firmware override active (observed C9=0x{0:X4} C8=0x{1:X4} C6=0x{2:X4} FD=0x{3:X4}).",
-                        c9, c8, c6, fd),
+                    true, false, true, edidModel, "Unverified Override",
+                    string.Format("Unverified firmware override active (EDID={0} C9=0x{1:X4} C8=0x{2:X4} C6=0x{3:X4} FD=0x{4:X4}).",
+                        edidModel, c9, c8, c6, fd),
                     panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
             }
 
             return new FirmwareGateResult(
-                false, false, false, "",
-                string.Format("Firmware fingerprint mismatch (observed C9=0x{0:X4} C8=0x{1:X4} C6=0x{2:X4} FD=0x{3:X4}). Refusing writes for safety.",
-                    c9, c8, c6, fd),
+                false, false, false, edidModel, "",
+                string.Format("Model/firmware not yet verified (EDID={0} C9=0x{1:X4} C8=0x{2:X4} C6=0x{3:X4} FD=0x{4:X4}). Running read-only for safety.",
+                    edidModel, c9, c8, c6, fd),
                 panelId, rawPanel, hasC9, c9, rawC9, hasC8, c8, hasC6, c6, hasFD, fd, hasRegs, sig48, sigB0, reg79);
         }
 
@@ -1593,7 +1643,7 @@ namespace XiaomiDimming
             if (session != null) return session;
 
             throw new MonitorNotFoundException(
-                "Xiaomi G Pro 27i (XMI27B2) not found. Supported: AMD (ADL) and NVIDIA (NVAPI, experimental). Intel graphics are not supported.\n"
+                "Xiaomi/Redmi G Pro 27i (XMI27B2 / XMIB015) not found. Supported: AMD (ADL) and NVIDIA (NVAPI, experimental). Intel graphics are not supported.\n"
                 + amdDiag + "\n" + nvDiag);
         }
 
