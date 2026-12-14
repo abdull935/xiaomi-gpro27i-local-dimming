@@ -28,7 +28,7 @@ body:
     id: osd_fw
     attributes:
       label: Firmware Version Shown in Monitor OSD
-      placeholder: "e.g., V1.0.06, V1.0.07, V1.0.08"
+      placeholder: "e.g., 1.0.0.6, 1.0.0.7, 1.0.0.8, 1.0.0.9"
     validations:
       required: true
   - type: textarea

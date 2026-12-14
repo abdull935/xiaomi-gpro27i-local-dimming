@@ -1,6 +1,6 @@
 # Xiaomi G Pro 27i DDC/CI Protocol Reference (`SC2E` Engine)
 
-This document records the wire protocol, hardware quirks, and safety mechanisms implemented in `src/Protocol.cs` and `src/MonitorBackend.cs` for the **Xiaomi Mini LED Gaming Monitor G Pro 27i** (`P27QBA-RGPGL`, EDID `XMI27B2`, MediaTek/MStar `MT9800` / `MST9U5` scaler, firmware `V1.0.07`).
+This document records the wire protocol, hardware quirks, and safety mechanisms implemented in `src/Protocol.cs` and `src/MonitorBackend.cs` for the **Xiaomi Mini LED Gaming Monitor G Pro 27i** (`P27QBA-RGPGL`, EDID `XMI27B2`, MediaTek/MStar `MT9800` / `MST9U5` scaler, firmware `1.0.0.7`).
 
 ---
 
@@ -20,7 +20,7 @@ All traffic uses standard VESA DDC/CI I2C address **7-bit `0x37`** (**8-bit `0x6
   ```
   *(Per VESA DDC/CI, the monitor reply checksum includes the implicit virtual host address `0x50`.)*
 
-### Verified Test Vectors (Observed Live on `V1.0.07`)
+### Verified Test Vectors (Observed Live on `1.0.0.7`)
 | Operation | Wire Frame (Hex) |
 |---|---|
 | Read `SC2E_4A` (`0x2E80004A`) | `6E 51 86 CC A8 2E 80 00 4A 39` |
@@ -37,7 +37,7 @@ All traffic uses standard VESA DDC/CI I2C address **7-bit `0x37`** (**8-bit `0x6
 
 ## 2. Window-Relative `SC2E` Addressing (`0x2E8000xx`)
 
-Inside `MT9800` firmware `V1.0.07`, AlignControl Table #1 exposes:
+Inside `MT9800` firmware `1.0.0.7`, AlignControl Table #1 exposes:
 - `CMD 0xCC 0xA8 <u32_be addr>` — Read 1 scaler register byte (`6E 81 VAL CHK`).
 - `CMD 0xCC 0xA7 <u32_be addr> <u8 val>` — Write 1 volatile scaler register byte.
 
@@ -71,7 +71,7 @@ Because `CMD 0xCC 0xA8` replies (`6E 81 VAL CHK`) do not echo the requested regi
 
 ## 5. Multi-Factor Firmware Gate
 
-Live probing on Xiaomi G Pro 27i `V1.0.07` showed that Xiaomi left VCP `0xC9` (Display Firmware Level) unpopulated (`0x0000`, max `0xFFFF`). Therefore, `EvaluateFirmwareGate` checks **three independent layers** before permitting any write:
+Live probing on Xiaomi G Pro 27i `1.0.0.7` showed that Xiaomi left VCP `0xC9` (Display Firmware Level) unpopulated (`0x0000`, max `0xFFFF`). Therefore, `EvaluateFirmwareGate` checks **three independent layers** before permitting any write:
 1. **Panel ID (`CMD 0xCC 0x36`):** Must verify checksum and contain `MST9U5_PanelCMIM236HGJ_L21` (never skippable).
 2. **Bound `SC2E` sanity:** `SC2E_48 == 0xFF`, `SC2E_B0 == 0xFF`, and `(SC2E_79 & 0x01) == 0` (never skippable). Note: `SC2E_79` bits 2, 5, and 7 have active runtime writers in firmware for picture/HDR paths, so only bit 0 (gain MSB) is invariant.
 3. **VCP Identity Fingerprint:** Matches `0xC9` (`0x0000`), `0xC8` (`0x5605`), `0xC6` (`0x45CC`), and `0xFD` (`0x0074`) against `KnownFirmware.VerifiedProfiles`. Unrecognized firmware defaults to **read-only mode** unless `allow_unknown_firmware=true` is explicitly configured.

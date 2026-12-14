@@ -75,7 +75,7 @@ You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (appe
 | Component | Status | Notes |
 |---|---|---|
 | **Monitor** | **Xiaomi G Pro 27i (`XMI27B2`)** | Strictly verified by 12-byte EDID header (`00 FF FF FF FF FF FF 00 61 A9 B2 27`) |
-| **Firmware** | **Verified on `V1.0.07`** | Only firmware fingerprints listed in `KnownFirmware.VerifiedProfiles` allow writes. All other firmware runs in **read-only mode** (`probe` / `status` only). Advanced escape hatch: `allow_unknown_firmware=true` in `%AppData%\XiaomiDimming\config.txt` (skips VCP fingerprint only — never skips panel string or `SC2E` sanity checks). |
+| **Firmware** | **Verified on `1.0.0.7`** | Only firmware fingerprints listed in `KnownFirmware.VerifiedProfiles` allow writes. All other firmware runs in **read-only mode** (`probe` / `status` only). Advanced escape hatch: `allow_unknown_firmware=true` in `%AppData%\XiaomiDimming\config.txt` (skips VCP fingerprint only — never skips panel string or `SC2E` sanity checks). |
 | **AMD GPUs** | **Hardware-verified** | Tested on Radeon RX 9070 XT over **DisplayPort 180Hz** and **HDMI** (`atiadlxx.dll`) |
 | **NVIDIA GPUs** | **Experimental — not hardware-verified** | Implemented via `nvapi64.dll` (`NvAPI_I2CWrite`/`Read`), gated behind checksum-validated address probing + bound VCP round-trip + firmware gate before any write. Community testing welcome via `.\XiaomiDimming.exe probe \| Out-Host`! |
 | **Intel GPUs** | **Not supported** | Monitors connected directly to Intel integrated or discrete graphics outputs are **not supported**. |

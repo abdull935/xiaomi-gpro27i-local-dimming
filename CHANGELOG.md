@@ -28,7 +28,7 @@ All notable changes to this project will be documented in this file.
 ## [1.1.0] - 2026-12-14
 
 ### Hardware Verification Summary
-- Verified on **Xiaomi G Pro 27i (`XMI27B2`, `V1.0.07`, AMD Radeon RX 9070 XT)** across **DisplayPort 180Hz** (`probe`, 200× `status`, 150× consecutive `toggle` with 0 failures, all 4 modes, Windows HDR toggle, mid-write DP cable unplug & replug recovery, and safe Exit mid-toggle) and **HDMI** (`probe`, all 4 modes, and 10× `toggle` with 0 failures).
+- Verified on **Xiaomi G Pro 27i (`XMI27B2`, `1.0.0.7`, AMD Radeon RX 9070 XT)** across **DisplayPort 180Hz** (`probe`, 200× `status`, 150× consecutive `toggle` with 0 failures, all 4 modes, Windows HDR toggle, mid-write DP cable unplug & replug recovery, and safe Exit mid-toggle) and **HDMI** (`probe`, all 4 modes, and 10× `toggle` with 0 failures).
 - **NVIDIA NVAPI** remains **Experimental — not hardware-verified** until community hardware testing confirms it.
 
 ### Security & Protocol Safety
@@ -60,4 +60,4 @@ All notable changes to this project will be documented in this file.
 
 ## [1.0.0] - 2026-12-14
 
-- Initial public release: silent Windows tray utility toggling Local Dimming (`Off`, `Low`, `Medium`, `High`) on Xiaomi G Pro 27i (`XMI27B2`, `V1.0.07`) via AMD ADL (`atiadlxx.dll`) and initial NVIDIA NVAPI (`nvapi64.dll`) implementation.
+- Initial public release: silent Windows tray utility toggling Local Dimming (`Off`, `Low`, `Medium`, `High`) on Xiaomi G Pro 27i (`XMI27B2`, `1.0.0.7`) via AMD ADL (`atiadlxx.dll`) and initial NVIDIA NVAPI (`nvapi64.dll`) implementation.

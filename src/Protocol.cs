@@ -667,7 +667,7 @@ namespace XiaomiDimming
     {
         public const string ExpectedPanelSubstring = "MST9U5_PanelCMIM236HGJ_L21";
 
-        // Captured LIVE via read-only probe on Xiaomi G Pro 27i (XMI27B2, V1.0.07) over DisplayPort 180Hz:
+        // Captured LIVE via read-only probe on Xiaomi G Pro 27i (XMI27B2, 1.0.0.7) over DisplayPort 180Hz:
         //   VCP 0xC9 (Firmware Level):  6E 88 02 00 C9 01 FF FF 00 00 7C -> 0x0000 (Xiaomi left C9 unpopulated)
         //   VCP 0xC8 (Controller Type): 6E 88 02 00 C8 01 00 00 56 05 2E -> 0x5605 (MediaTek/MStar)
         //   VCP 0xC6 (App Enable Key):  6E 88 02 00 C6 01 FF FF 45 CC FA -> 0x45CC
@@ -676,9 +676,9 @@ namespace XiaomiDimming
         public static readonly FirmwareFingerprint[] VerifiedProfiles = new FirmwareFingerprint[]
         {
             new FirmwareFingerprint(
-                "Xiaomi G Pro 27i V1.0.07",
+                "Xiaomi G Pro 27i 1.0.0.7",
                 ExpectedPanelSubstring,
-                0x0000, // VCP 0xC9 (unpopulated 0x0000 on V1.0.07; verified alongside C8/C6/FD + CC 36)
+                0x0000, // VCP 0xC9 (unpopulated 0x0000 on 1.0.0.7; verified alongside C8/C6/FD + CC 36)
                 0x5605, // VCP 0xC8 (MediaTek/MStar controller)
                 0x45CC, // VCP 0xC6 (Application Enable Key)
                 0x0074  // VCP 0xFD (Vendor-specific code)
