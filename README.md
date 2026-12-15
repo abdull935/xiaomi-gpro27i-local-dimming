@@ -1,6 +1,6 @@
 # Xiaomi G Pro 27i — Local Dimming Tray Controller
 
-A silent Windows system-tray and global-hotkey utility that toggles **Mini LED Local Dimming** (**Off · Low · Medium · High**) on the **Xiaomi Mini LED Gaming Monitor G Pro 27i** (`P27QBA-RGPGL` / EDID `XMI27B2`) directly from Windows over **DisplayPort (180Hz)** or **HDMI** — without reaching behind your monitor for the OSD joystick.
+A silent Windows system-tray and global-hotkey utility that toggles **Mini LED Local Dimming** (**Off · Low · Medium · High**) on the **Xiaomi Mini LED Gaming Monitor G Pro 27i** (`P27QBA-RGPGL` / EDID `XMI27B2`) and **Redmi G Pro 27 CN** (EDID `XMIB015`) directly from Windows over **DisplayPort (180Hz)** or **HDMI** — without reaching behind your monitor for the OSD joystick.
 
 ---
 
@@ -15,13 +15,13 @@ This tool uses the monitor's MediaTek/MStar `CMD 0xCC` Table #1 DDC/CI scaler re
 ## Features
 
 - **100% Silent, Compact Tray Utility (`XiaomiDimming.exe`)** — Lives quietly in your system tray with a sleek 8-row Windows 11 rounded-corner menu (settings tucked cleanly under **Settings ▸**). Never opens a window on boot, never steals focus from fullscreen games, and keeps routine toast notifications **off by default**.
-- **~3× Faster Switching (~0.5–0.6 s)** — Pre-warms the read-only firmware gate silently on launch/wake so even your **very first toggle** takes ~0.5 s (~0.25 s visual switch), verified via bound readback on every register.
+- **Fast, Glitch-Free Switching** — Pre-warms the read-only firmware gate silently on launch/wake and uses staged, verified register ordering so switching works smoothly whether monitor OSD Local Dimming is **On or Off** (no blinding brightness bug and no dark-flash glitches).
 - **Custom Global Hotkey Recorder** — Default `Ctrl + Alt + F11`, plus presets **and** a live **Settings ▸ Global Hotkey ▸ Custom...** recorder supporting any `Ctrl/Alt/Shift + key` or `F1–F24` combo with real-time Windows conflict detection.
 - **Configurable Left-Click + Debounce** — Single left-click toggles **Off ↔ High** (or **Off ↔ Medium**), or can be switched to **Open Menu**; includes a 400 ms double-click debounce.
 - **All 4 Hardware Modes + Smart Enforce Mode** — Right-click to pick **High, Medium, Low, or Off**, or enable **Settings ▸ Enforce Chosen Mode** to automatically remember and re-apply your last chosen mode once after **PC boot**, **monitor idle standby wake**, **PC sleep/wake**, **Windows unlock (`Win + L`)**, or **HDR / display changes** (zero background polling).
 - **Built-In CLI Commands** — Supports `probe`, `status`, `toggle`, `high`, `medium`, `low`, `off`, and `--json` from PowerShell for scripts, Stream Deck, and AutoHotkey.
 - **Diagnostics & Rolling Log** — Logs every operation, retry metric, and error to `%AppData%\XiaomiDimming\log.txt` (256 KB rolling + `.old`), with a 1-click **Settings ▸ Copy Diagnostics** button.
-- **Zero EEPROM Wear** — Talks exclusively to volatile hardware scaler registers (`SC2E`), never touches flash/EEPROM, never locks the OSD, and never resets Brightness.
+- **Zero EEPROM Wear** — Talks exclusively to volatile hardware registers (`SC2E` + `RIU 0x042C` bit 2), never touches flash/EEPROM, never locks the OSD, and preserves your Brightness setting.
 
 ---
 
@@ -63,7 +63,7 @@ You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (appe
 | `0` | Success |
 | `1` | Unexpected error |
 | `2` | Invalid command or usage |
-| `3` | Monitor not found (`XMI27B2` not detected on AMD/NVIDIA outputs) |
+| `3` | Monitor not found (`XMI27B2` / `XMIB015` not detected on AMD/NVIDIA outputs) |
 | `4` | Firmware not verified (read-only mode) or blocked by `DdcCommandPolicy` |
 | `5` | DDC/CI timeout or protocol error |
 | `6` | Partial state (write failed and rollback could not confirm clean restoration) |
@@ -77,12 +77,12 @@ You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (appe
 | **Monitor** | **Xiaomi G Pro 27i (`XMI27B2`) & Redmi G Pro 27 CN (`XMIB015`)** | Strictly verified by 12-byte EDID header (`00 FF FF FF FF FF FF 00 61 A9 B2 27` or `15 B0`) |
 | **Firmware** | **Verified on `1.0.0.7` (`XMI27B2`) & `1.0.19` (`XMIB015`)** | Only EDID + firmware fingerprints listed in `KnownFirmware.VerifiedProfiles` allow writes. All other firmware runs in **read-only mode** (`probe` / `status` only). Advanced escape hatch: `allow_unknown_firmware=true` in `%AppData%\XiaomiDimming\config.txt` (skips VCP/EDID fingerprint only — never skips panel string or `SC2E` sanity checks). |
 | **AMD GPUs** | **Hardware-verified** | Tested on Radeon RX 9070 XT over **DisplayPort 180Hz** and **HDMI** (`atiadlxx.dll`) |
-| **NVIDIA GPUs** | **Experimental — not hardware-verified** | Implemented via `nvapi64.dll` (`NvAPI_I2CWrite`/`Read`), gated behind checksum-validated address probing + bound VCP round-trip + firmware gate before any write. Community testing welcome via `.\XiaomiDimming.exe probe \| Out-Host`! |
+| **NVIDIA GPUs** | **Hardware-verified** | Tested via `nvapi64.dll` (`NvAPI_I2CWrite`/`Read`) on GeForce RTX 3070 over **DisplayPort** (checksum-validated address probing + bound VCP round-trip + firmware gate). |
 | **Intel GPUs** | **Not supported** | Monitors connected directly to Intel integrated or discrete graphics outputs are **not supported**. |
 | **OS** | **Windows 10 / 11 (64-bit)** | Uses built-in .NET Framework 4.8 — zero extra runtimes required |
 
-> **On another firmware (`1.0.0.6`, `1.0.0.8`+) or an NVIDIA GPU?**
-> Run the 100% read-only probe command in PowerShell and paste the output into a [Firmware / NVIDIA Probe Issue](../../issues/new?template=firmware-or-nvidia-probe.yml) so we can verify compatibility and add your firmware fingerprint:
+> **On another firmware (`1.0.0.6`, `1.0.0.8`+) or model?**
+> Run the 100% read-only probe command in PowerShell and paste the output into a [Firmware Probe Issue](../../issues/new?template=firmware-or-nvidia-probe.yml) so we can verify compatibility and add your firmware fingerprint:
 > ```powershell
 > .\XiaomiDimming.exe probe | Out-Host
 > ```

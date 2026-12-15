@@ -6,7 +6,7 @@
 
 ## 1. Threat Model & Scope
 
-`XiaomiDimming` is a local, offline Windows user-mode utility that controls Mini LED Local Dimming on one specific monitor model (**Xiaomi G Pro 27i**, EDID `XMI27B2`) over DDC/CI.
+`XiaomiDimming` is a local, offline Windows user-mode utility that controls Mini LED Local Dimming on verified **Xiaomi G Pro 27i** (`XMI27B2`) and **Redmi G Pro 27 CN** (`XMIB015`) monitors over DDC/CI.
 
 Because it writes undocumented MediaTek/MStar scaler registers over DDC/CI, the primary safety risks are:
 1. Sending vendor commands to the **wrong monitor** or an **incompatible firmware revision**.
@@ -26,16 +26,18 @@ Every outgoing I2C address and DDC/CI payload passes through `DdcCommandPolicy` 
 | I2C `0x6E` / `0x6F` (7-bit `0x37`) | Read / Write | Standard VESA DDC/CI channel only |
 | VCP Get (`0x01`) for `0x10`, `0xC6`, `0xC8`, `0xC9`, `0xDF`, `0xFD` | Read-only | Buffer priming & hardware/firmware identity |
 | `CMD 0xCC 0x36` | Read-only | Scaler/panel ID string (`MST9U5_PanelCMIM236HGJ_L21`) |
-| `CMD 0xCC 0xA8 <addr>` | Read-only | Window-relative `SC2E` register reads (`4A, 8C, 78, 79, 3E, 87, 49, 48, B0`) |
-| `CMD 0xCC 0xA7 <addr> <val>` | Volatile write | Only the 7 Local Dimming registers below, with masked RMW verification |
+| `CMD 0xCC 0xA8 <addr>` | Read-only | Allowlisted volatile register reads (`SC2E`: `4A, 4B, 8C, 78, 79, 3E, 87, 49, 48, B0` + `RIU 0x042C`) |
+| `CMD 0xCC 0xA7 <addr> <val>` | Volatile write | Only the allowlisted Local Dimming registers below, with masked RMW verification |
 
 ### Strictly Permitted Write Masks (`CC A7`)
 - `0x2E80004A`: only `0x00` or `0xFF`
+- `0x2E80004B`: LD Global Strength brightness (`0x10..0xFF` only — `0x00..0x0F` forbidden so black screen is impossible)
 - `0x2E80008C`: only bit 6 (`0x40`) may differ from pre-read value
 - `0x2E800078`: low nibble must match pre-read value; high nibble must be in `{0x00, 0x80, 0xB0, 0xF0}`
 - `0x2E800079`: upper 7 bits must match pre-read value; bit 0 must be `0`
 - `0x2E80003E`: high nibble must match pre-read value; low nibble must be in `{0x00, 0x01, 0x06, 0x08}`
 - `0x2E800087`, `0x2E800049`: only `0xF5` or `0x00`
+- `0x0000042C`: only bit 2 (`0x04`, Global PWM vs LD-SPI backlight mode GPIO) may differ from pre-read value; all other 7 GPIO bits must match pre-read value
 
 ### Explicitly Forbidden (Never Emitted)
 - **Any VCP Set (`0x03 ...`)**, especially VCP `0xDC` and `0xD6` (known on Xiaomi firmware to corrupt EEPROM and lock the OSD joystick).
@@ -49,13 +51,13 @@ Every outgoing I2C address and DDC/CI payload passes through `DdcCommandPolicy` 
 
 ## 3. Multi-Layer Hardware Guardrails
 
-1. **Strict 12-byte EDID Verification:** Both AMD and NVIDIA backends match `00 FF FF FF FF FF FF 00 61 A9 B2 27` (`XMI27B2`) before opening a session.
+1. **Strict 12-byte EDID Verification:** Both AMD and NVIDIA backends match `00 FF FF FF FF FF FF 00 61 A9 B2 27` (`XMI27B2`) or `00 FF FF FF FF FF FF 00 61 A9 15 B0` (`XMIB015`) before opening a session.
 2. **Request-Bound Register Reads:** Every register read runs through `TryReadRegBound` with `IBufferPrimer` (`AdaptiveProbeOrPrimeBufferPrimer` / `VcpBufferPrimer`), eliminating silent stale-reply aliasing (`0` wrong reads across `200,000` simulated reads under 30% packet drops and worst-case `ReplayLastReply`).
 3. **Multi-Factor Firmware Gate:** Before any write in a session, `EvaluateFirmwareGate` verifies:
    - Panel string via chunked 16+16 `CMD 0xCC 0x36` (`MST9U5_PanelCMIM236HGJ_L21`, XOR checksum verified) — **never skippable**.
    - Bound `SC2E_48 == 0xFF`, `SC2E_B0 == 0xFF`, and `(SC2E_79 & 0x01) == 0` — **never skippable**.
    - Multi-factor VCP fingerprint (`0xC9`, `0xC8`, `0xC6`, `0xFD`) against `KnownFirmware.VerifiedProfiles`. Unmatched firmware runs in **read-only mode** unless the user explicitly sets `allow_unknown_firmware=true` in `%AppData%\XiaomiDimming\config.txt`.
-4. **VSync ISR Bank-Race Consensus Guard:** Because MT9800 firmware `ReadRegByte (0x0542B0)` does not disable interrupts around its bank-select write (~1-in-1,400 wrong-bank read at 180Hz), `SetMode` requires **2 consecutive agreeing bound reads** (`TryReadRegConsensus`) on every masked RMW register (`8C`, `78`, `79`, `3E`) before computing the write byte, and `ReadSnapshot` / `EvaluateFirmwareGate` automatically retry once on transient inconsistency.
+4. **VSync ISR Bank-Race Consensus Guard:** Because MT9800 firmware `ReadRegByte (0x0542B0)` does not disable interrupts around its bank-select write (~1-in-1,400 wrong-bank read at 180Hz), `SetMode` requires **2 consecutive agreeing bound reads** (`TryReadRegConsensus`, cached per session once confirmed) on every masked RMW register (`8C`, `78`, `79`, `3E`, and `0x042C`) before computing the write byte, and `ReadSnapshot` / `EvaluateFirmwareGate` automatically retry once on transient inconsistency.
 5. **Transactional Rollback & Deadlines:** All operations share strict `Stopwatch` deadlines. Partial failures roll back already-written registers and report the **measured** hardware state (`PartialState`, CLI exit code `6`) rather than guessing.
 
 ---

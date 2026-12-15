@@ -378,7 +378,7 @@ namespace XiaomiDimming
     }
 
     // =========================================================================
-    // NVIDIA GeForce / RTX Backend (System32\nvapi64.dll - Experimental)
+    // NVIDIA GeForce / RTX Backend (System32\nvapi64.dll)
     // =========================================================================
     internal sealed class NvidiaNvapiSession : IDdcSession
     {
@@ -459,7 +459,7 @@ namespace XiaomiDimming
         private uint displayMask;
         private readonly NvapiReadAddrSelector readAddrSelector = new NvapiReadAddrSelector();
 
-        public string GpuVendor { get { return "NVIDIA (Experimental)"; } }
+        public string GpuVendor { get { return "NVIDIA"; } }
         public string Connector { get; private set; }
         public string EdidModel { get; private set; }
 
@@ -1812,7 +1812,7 @@ namespace XiaomiDimming
             if (session != null) return session;
 
             throw new MonitorNotFoundException(
-                "Xiaomi/Redmi G Pro 27i (XMI27B2 / XMIB015) not found. Supported: AMD (ADL) and NVIDIA (NVAPI, experimental). Intel graphics are not supported.\n"
+                "Xiaomi/Redmi G Pro 27i (XMI27B2 / XMIB015) not found. Supported: AMD (ADL) and NVIDIA (NVAPI). Intel graphics are not supported.\n"
                 + amdDiag + "\n" + nvDiag);
         }
 
