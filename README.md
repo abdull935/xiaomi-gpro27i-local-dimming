@@ -95,7 +95,7 @@ This utility was **self-reviewed** (not externally audited); see **[SECURITY.md]
 
 - **Pure user-mode .NET 4.8 x64 binary** — zero kernel drivers (no `WinRing0.sys`), zero process memory access/injection, zero `SetWindowsHookEx` hooks, zero screen overlays, zero network traffic.
 - **Anti-DLL Hijacking** — loads `atiadlxx.dll` and `nvapi64.dll` strictly from `C:\Windows\System32` via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
-- **Transparent source** — dependency-free C# source in [`src/`](src/) with 20 automated simulated-monitor safety tests in [`tests/`](tests/).
+- **Transparent source** — dependency-free C# source in [`src/`](src/) with 22 automated simulated-monitor safety tests in [`tests/`](tests/).
 
 > **Windows SmartScreen note:** Because this is a free, open-source, unsigned binary (no EV code-signing certificate), Windows Defender SmartScreen may warn on first download. You can inspect [`src/`](src/) and build locally.
 >

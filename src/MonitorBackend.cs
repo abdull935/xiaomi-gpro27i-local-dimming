@@ -702,6 +702,9 @@ namespace XiaomiDimming
         private FirmwareGateResult cachedGate;
         private readonly bool[] hasConfirmedPreserved = new bool[7];
         private readonly byte[] confirmedPreservedBits = new byte[7];
+        private bool hasConfirmed42cPreserved = false;
+        private byte confirmed42cPreservedBits = 0;
+        private bool enteredLdFromPwmMode = false;
 
         public DimmingEngine(
             IBufferPrimer primer,
@@ -719,6 +722,8 @@ namespace XiaomiDimming
         public void InvalidateGate()
         {
             cachedGate = null;
+            hasConfirmed42cPreserved = false;
+            enteredLdFromPwmMode = false;
             primer.ResetSessionState();
         }
 
@@ -745,19 +750,19 @@ namespace XiaomiDimming
                 DdcCommandPolicy.CheckPayload(req);
                 if (s.WriteDdcPayload(req))
                 {
-                    sleep(attempt < 4 ? 35 : 50);
+                    sleep(attempt < 4 ? 20 : 40);
                     Array.Clear(reply, 0, reply.Length);
                     if (s.ReadDdcRaw(reply) && DdcFrames.IsValidVcpReply(reply, vcpCode, out maxVal, out curVal))
                     {
                         rawHex = DdcFrames.FormatHex(reply, 11);
-                        sleep(15);
+                        primer.NotifyVcpPrimed();
                         return true;
                     }
                 }
-                primer.NotifyTransportFault();
                 stats.ReadRetries++;
-                sleep(15);
+                sleep(10);
             }
+            primer.NotifyTransportFault();
             return false;
         }
 
@@ -846,7 +851,7 @@ namespace XiaomiDimming
                 DdcCommandPolicy.CheckPayload(req);
                 if (s.WriteDdcPayload(req))
                 {
-                    sleep(attempt < 4 ? 8 : (attempt < 8 ? 16 : 30));
+                    sleep(attempt < 4 ? 6 : (attempt < 8 ? 12 : 25));
                     Array.Clear(recv, 0, recv.Length);
                     if (s.ReadDdcRaw(recv))
                     {
@@ -869,7 +874,7 @@ namespace XiaomiDimming
                 }
 
                 stats.ReadRetries++;
-                sleep(attempt < 4 ? 4 : 12);
+                sleep(attempt < 4 ? 2 : 8);
             }
             return false;
         }
@@ -891,13 +896,13 @@ namespace XiaomiDimming
                     continue;
                 }
 
-                sleep(attempt < 4 ? 8 : (attempt < 8 ? 16 : 30));
+                sleep(attempt < 4 ? 10 : (attempt < 8 ? 16 : 25));
                 byte readBack;
                 if (TryReadRegBound(s, addr, deadline, stats, out readBack) && readBack == newVal)
                     return true;
 
                 stats.WriteRetries++;
-                sleep(attempt < 4 ? 4 : 12);
+                sleep(attempt < 4 ? 4 : 10);
             }
             return false;
         }
@@ -1161,6 +1166,17 @@ namespace XiaomiDimming
                         confirmedPreservedBits[idx] = (byte)(confirmed & masks[k]);
                     }
                 }
+
+                if (!hasConfirmed42cPreserved && !deadline.Expired)
+                {
+                    byte raw42c, conf42c;
+                    if (TryReadRegBound(s, DdcCommandPolicy.REG_BL_MODE_GPIO, deadline, stats, out raw42c) &&
+                        TryReadRegConsensus(s, DdcCommandPolicy.REG_BL_MODE_GPIO, raw42c, deadline, stats, out conf42c))
+                    {
+                        hasConfirmed42cPreserved = true;
+                        confirmed42cPreservedBits = (byte)(conf42c & 0xFB);
+                    }
+                }
             }
 
             return snap;
@@ -1213,8 +1229,11 @@ namespace XiaomiDimming
             // 2. Bound-read all 7 pre-state registers (reuse snapshot if Toggle already measured it)
             DimmingSnapshot pre = preReadOrNull ?? ReadSnapshot(s, deadline, stats);
 
-            byte[] preVals = new byte[] { pre.R4A, pre.R8C, pre.R78, pre.R79, pre.R3E, pre.R87, pre.R49 };
-            uint[] addrs   = new uint[]
+            // Unified 9-slot register table:
+            //   0..6 = SC2E Local Dimming registers (4A, 8C, 78, 79, 3E, 87, 49)
+            //   7    = SC2E_4B [Global Strength] (only populated on OSD-Off -> On handoff)
+            //   8    = RIU 0x042C bit 2 GPIO (only populated on OSD-Off <-> On handoff)
+            uint[] addrs = new uint[]
             {
                 DdcCommandPolicy.REG_STRENGTH,
                 DdcCommandPolicy.REG_ENABLE,
@@ -1222,9 +1241,12 @@ namespace XiaomiDimming
                 DdcCommandPolicy.REG_GAIN_HI,
                 DdcCommandPolicy.REG_PARAM2,
                 DdcCommandPolicy.REG_FLOOR1,
-                DdcCommandPolicy.REG_FLOOR2
+                DdcCommandPolicy.REG_FLOOR2,
+                DdcCommandPolicy.REG_GLOBAL_STRENGTH,
+                DdcCommandPolicy.REG_BL_MODE_GPIO
             };
 
+            byte[] preVals = new byte[] { pre.R4A, pre.R8C, pre.R78, pre.R79, pre.R3E, pre.R87, pre.R49, 0, 0 };
             byte[] tgtVals = new byte[]
             {
                 strength,
@@ -1233,7 +1255,9 @@ namespace XiaomiDimming
                 (byte)(preVals[3] & 0xFE),
                 (byte)((preVals[4] & 0xF0) | param2),
                 floor,
-                floor
+                floor,
+                0,
+                0
             };
 
             // 2b. VSync ISR bank-race consensus guard for every masked RMW register we plan to write:
@@ -1265,9 +1289,90 @@ namespace XiaomiDimming
                 else if (idx == 4) tgtVals[4] = (byte)((confirmed & 0xF0) | param2);
             }
 
+            // 2c. OSD-Off backlight mode handoff (RIU 0x042C bit 2 + SC2E_4B [Global Strength]):
+            //     Folded straight into our 3-stage pipeline so OSD-Off toggles run almost as fast as OSD-On
+            //     and participate in exact reverse-order rollback:
+            //       - OSD-Off -> On: sync SC2E_4B in Stage 1 (verified before bit 2 flips!), flip 0x042C bit 2 -> 1 in Stage 2.
+            //       - On -> Off (when enteredLdFromPwmMode): restore 0x042C bit 2 -> 0 in Stage 3 (after LD is verified Off).
+            //       - OSD-On (0x042C bit 2 == 1 already): neither register is written.
+            bool willEnterLdFromPwm = false;
+            bool willExitLdToPwm = false;
+
+            if (target != DimmingState.Off)
+            {
+                byte raw42c;
+                if (!TryReadRegBound(s, DdcCommandPolicy.REG_BL_MODE_GPIO, deadline, stats, out raw42c))
+                    throw new DdcTimeoutException("Timed out reading backlight mode GPIO (RIU 0x042C).");
+
+                if ((raw42c & 0x04) == 0)
+                {
+                    byte confirmed42c = raw42c;
+                    byte curPreserved42c = (byte)(raw42c & 0xFB);
+                    if (!hasConfirmed42cPreserved || confirmed42cPreservedBits != curPreserved42c)
+                    {
+                        if (!TryReadRegConsensus(s, DdcCommandPolicy.REG_BL_MODE_GPIO, raw42c, deadline, stats, out confirmed42c))
+                            throw new DdcTimeoutException("Timed out confirming backlight mode GPIO consensus (RIU 0x042C).");
+                        hasConfirmed42cPreserved = true;
+                        confirmed42cPreservedBits = (byte)(confirmed42c & 0xFB);
+                    }
+
+                    if ((confirmed42c & 0x04) == 0)
+                    {
+                        // VCP 0x10 read also acts as a free buffer prime (NotifyVcpPrimed)
+                        ushort maxBri, curBri;
+                        if (!TryReadVcp(s, 0x10, deadline, stats, out maxBri, out curBri))
+                            throw new DdcTimeoutException("Timed out reading VCP 0x10 brightness before enabling Local Dimming.");
+
+                        int brightnessPct = (maxBri > 0 && maxBri != 100)
+                            ? (int)(((long)curBri * 100L + (maxBri / 2)) / maxBri)
+                            : (int)curBri;
+                        byte target4b = DdcCommandPolicy.ComputeLdGlobalStrength(brightnessPct);
+
+                        byte pre4b;
+                        if (!TryReadRegBound(s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, deadline, stats, out pre4b))
+                            throw new DdcTimeoutException("Timed out reading SC2E_4B global strength.");
+
+                        preVals[7] = pre4b;
+                        tgtVals[7] = target4b;
+                        preVals[8] = confirmed42c;
+                        tgtVals[8] = (byte)(confirmed42c | 0x04);
+                        willEnterLdFromPwm = true;
+                    }
+                }
+            }
+            else if (enteredLdFromPwmMode)
+            {
+                byte raw42c;
+                if (!TryReadRegBound(s, DdcCommandPolicy.REG_BL_MODE_GPIO, deadline, stats, out raw42c))
+                    throw new DdcTimeoutException("Timed out reading backlight mode GPIO (RIU 0x042C) while returning to Off.");
+
+                if ((raw42c & 0x04) != 0)
+                {
+                    byte confirmed42c = raw42c;
+                    byte curPreserved42c = (byte)(raw42c & 0xFB);
+                    if (!hasConfirmed42cPreserved || confirmed42cPreservedBits != curPreserved42c)
+                    {
+                        if (!TryReadRegConsensus(s, DdcCommandPolicy.REG_BL_MODE_GPIO, raw42c, deadline, stats, out confirmed42c))
+                            throw new DdcTimeoutException("Timed out confirming backlight mode GPIO consensus (RIU 0x042C).");
+                        hasConfirmed42cPreserved = true;
+                        confirmed42cPreservedBits = (byte)(confirmed42c & 0xFB);
+                    }
+
+                    if ((confirmed42c & 0x04) != 0)
+                    {
+                        preVals[8] = confirmed42c;
+                        tgtVals[8] = (byte)(confirmed42c & 0xFB);
+                        willExitLdToPwm = true;
+                    }
+                }
+                else
+                {
+                    enteredLdFromPwmMode = false;
+                }
+            }
+
             // Pre-validate every intended write against DdcCommandPolicy BEFORE touching hardware
-            var changedIndices = new List<int>();
-            var writeReqs = new byte[7][];
+            var writeReqs = new byte[9][];
             for (int i = 0; i < addrs.Length; i++)
             {
                 if (preVals[i] != tgtVals[i])
@@ -1275,93 +1380,149 @@ namespace XiaomiDimming
                     DdcCommandPolicy.CheckWrite(addrs[i], tgtVals[i], preVals[i]);
                     writeReqs[i] = DdcFrames.BuildRegWritePayload(addrs[i], tgtVals[i]);
                     DdcCommandPolicy.CheckPayload(writeReqs[i]);
-                    changedIndices.Add(i);
                 }
             }
 
-            // 3. Apply changed registers: send pre-validated burst first so hardware switches rapidly,
-            //    then bound-read-verify every changed register and retry any dropped writes.
-            byte[] verifiedVals = new byte[7];
-            Array.Copy(preVals, verifiedVals, 7);
+            // 3. Apply changed registers in strict glitch-free hardware stages with verified barriers:
+            //    Never let Enable=ON see Gain=0/Param2=0, never let 0x042C bit 2=1 see stale SC2E_4B,
+            //    and never let Floor=0x00 see Enable=OFF/Gain=0, even if a DP AUX write silently drops!
+            //      Indices: 0=4A, 1=8C, 2=78, 3=79, 4=3E, 5=87, 6=49, 7=SC2E_4B, 8=RIU_042C
+            bool floorLowering = (preVals[5] != tgtVals[5] && tgtVals[5] == 0x00) ||
+                                 (preVals[6] != tgtVals[6] && tgtVals[6] == 0x00);
+            bool floorRaising  = (preVals[5] != tgtVals[5] && tgtVals[5] == 0xF5) ||
+                                 (preVals[6] != tgtVals[6] && tgtVals[6] == 0xF5);
+
+            int[][] stageTemplates;
+            if (target == DimmingState.Off || floorRaising)
+            {
+                stageTemplates = new int[][]
+                {
+                    new int[] { 5, 6 },           // Stage 1: Raise Floor to 0xF5 first (safe bright floor)
+                    new int[] { 1, 0 },           // Stage 2: Disable Enable/Strength (no-op for High->Low)
+                    new int[] { 2, 3, 4, 8 }      // Stage 3: Zero Gain/Param2 + restore 0x042C bit 2 -> 0 while LD is OFF
+                };
+            }
+            else if (floorLowering)
+            {
+                stageTemplates = new int[][]
+                {
+                    new int[] { 7, 2, 3, 4 },     // Stage 1: Sync SC2E_4B + Gain/Param2 while 0x042C=PWM / LD OFF
+                    new int[] { 8 },              // Stage 2: Flip 0x042C bit 2 -> 1 and verify BEFORE enabling LD
+                    new int[] { 0, 1 },           // Stage 3: Enable Strength & LD bit while 0x042C=1 & Floor=0xF5
+                    new int[] { 5, 6 }            // Stage 4: Lower Floor to 0x00 only after Stage 3 is verified!
+                };
+            }
+            else
+            {
+                // Off->Low or Medium<->High (Floor unchanged): sync SC2E_4B/Gain/Param2 -> 0x042C -> Enable
+                stageTemplates = new int[][]
+                {
+                    new int[] { 7, 2, 3, 4 },
+                    new int[] { 8 },
+                    new int[] { 0, 1 },
+                    new int[] { 5, 6 }
+                };
+            }
+
+            byte[] verifiedVals = new byte[9];
+            Array.Copy(preVals, verifiedVals, 9);
             var attemptedIndices = new List<int>();
 
-            for (int c = 0; c < changedIndices.Count && !deadline.Expired; c++)
+            for (int st = 0; st < stageTemplates.Length; st++)
             {
-                int idx = changedIndices[c];
-                attemptedIndices.Add(idx);
-                if (!s.WriteDdcPayload(writeReqs[idx]))
+                var stageChanged = new List<int>();
+                for (int k = 0; k < stageTemplates[st].Length; k++)
                 {
-                    primer.NotifyTransportFault();
-                    stats.WriteRetries++;
+                    int idx = stageTemplates[st][k];
+                    if (writeReqs[idx] != null)
+                        stageChanged.Add(idx);
                 }
-                sleep(8);
-            }
+                if (stageChanged.Count == 0) continue;
 
-            for (int c = 0; c < changedIndices.Count; c++)
-            {
-                int i = changedIndices[c];
-                byte readBack;
-                bool ok = !deadline.Expired &&
-                          TryReadRegBound(s, addrs[i], deadline, stats, out readBack) &&
-                          readBack == tgtVals[i];
-
-                if (!ok && !deadline.Expired)
+                // Send this tiny stage (at most 2-4 registers) with clean 12ms DDC/CI settle gap,
+                // then verify every register in this stage BEFORE advancing to the next hardware stage.
+                for (int c = 0; c < stageChanged.Count && !deadline.Expired; c++)
                 {
-                    stats.WriteRetries++;
-                    ok = TryWriteRegVerified(s, addrs[i], tgtVals[i], preVals[i], deadline, stats);
-                }
-
-                if (!ok)
-                {
-                    // 4. Best-effort rollback within a dedicated rollback deadline:
-                    //    Restore every attempted register (reverse order) back to preVals[idx].
-                    var rbDeadline = new Deadline(RollbackBudgetMs);
-                    for (int m = attemptedIndices.Count - 1; m >= 0 && !rbDeadline.Expired; m--)
+                    int idx = stageChanged[c];
+                    attemptedIndices.Add(idx);
+                    if (!s.WriteDdcPayload(writeReqs[idx]))
                     {
-                        int idx = attemptedIndices[m];
-                        int sliceMs = Math.Max(15, rbDeadline.RemainingMs / (m + 1));
-                        var regRbDeadline = new Deadline(sliceMs);
-                        try
+                        primer.NotifyTransportFault();
+                        stats.WriteRetries++;
+                    }
+                    sleep(12);
+                }
+
+                for (int c = 0; c < stageChanged.Count; c++)
+                {
+                    int i = stageChanged[c];
+                    byte readBack;
+                    bool ok = !deadline.Expired &&
+                              TryReadRegBound(s, addrs[i], deadline, stats, out readBack) &&
+                              readBack == tgtVals[i];
+
+                    if (!ok && !deadline.Expired)
+                    {
+                        stats.WriteRetries++;
+                        ok = TryWriteRegVerified(s, addrs[i], tgtVals[i], preVals[i], deadline, stats);
+                    }
+
+                    if (!ok)
+                    {
+                        // 4. Best-effort rollback within a dedicated rollback deadline:
+                        //    Restore every attempted register (including SC2E_4B & RIU 0x042C if touched)
+                        //    in exact reverse stage order back to preVals[idx].
+                        var rbDeadline = new Deadline(RollbackBudgetMs);
+                        for (int m = attemptedIndices.Count - 1; m >= 0 && !rbDeadline.Expired; m--)
                         {
-                            byte curVal;
-                            if (TryReadRegBound(s, addrs[idx], regRbDeadline, stats, out curVal) && curVal != preVals[idx])
+                            int idx = attemptedIndices[m];
+                            int sliceMs = Math.Max(15, rbDeadline.RemainingMs / (m + 1));
+                            var regRbDeadline = new Deadline(sliceMs);
+                            try
                             {
-                                TryWriteRegVerified(s, addrs[idx], preVals[idx], curVal, regRbDeadline, stats);
+                                byte curVal;
+                                if (TryReadRegBound(s, addrs[idx], regRbDeadline, stats, out curVal) && curVal != preVals[idx])
+                                {
+                                    TryWriteRegVerified(s, addrs[idx], preVals[idx], curVal, regRbDeadline, stats);
+                                }
+                            }
+                            catch (PolicyViolationException)
+                            {
+                                // Should never happen when restoring exact pre-read value
                             }
                         }
-                        catch (PolicyViolationException)
-                        {
-                            // Should never happen when restoring exact pre-read value
-                        }
-                    }
 
-                    // Measure actual resulting hardware state if link is still alive
-                    DimmingSnapshot measured;
-                    var measDeadline = new Deadline(PostRollbackMeasureBudgetMs);
-                    if (TryReadSnapshot(s, measDeadline, stats, out measured))
-                    {
-                        if (measured.State == pre.State)
+                        // Measure actual resulting hardware state if link is still alive
+                        DimmingSnapshot measured;
+                        var measDeadline = new Deadline(PostRollbackMeasureBudgetMs);
+                        if (TryReadSnapshot(s, measDeadline, stats, out measured))
                         {
-                            throw new DdcTimeoutException(string.Format(
-                                "Write failed on 0x{0:X8}; rolled back cleanly to {1} [{2}].",
-                                addrs[i], measured.State, measured.FormatRegisters()));
+                            if (measured.State == pre.State)
+                            {
+                                throw new DdcTimeoutException(string.Format(
+                                    "Write failed on 0x{0:X8}; rolled back cleanly to {1} [{2}].",
+                                    addrs[i], measured.State, measured.FormatRegisters()));
+                            }
+                            if (measured.State == target && !willEnterLdFromPwm && !willExitLdToPwm)
+                            {
+                                return measured;
+                            }
+                            throw new PartialStateException(string.Format(
+                                "Write failed on 0x{0:X8} and rollback left partial state ({1}) [{2}].",
+                                addrs[i], measured.State, measured.FormatRegisters()), measured);
                         }
-                        if (measured.State == target)
-                        {
-                            return measured;
-                        }
+
                         throw new PartialStateException(string.Format(
-                            "Write failed on 0x{0:X8} and rollback left partial state ({1}) [{2}].",
-                            addrs[i], measured.State, measured.FormatRegisters()), measured);
+                            "Write failed on 0x{0:X8} and monitor became unreachable during rollback/verification.",
+                            addrs[i]), null);
                     }
 
-                    throw new PartialStateException(string.Format(
-                        "Write failed on 0x{0:X8} and monitor became unreachable during rollback/verification.",
-                        addrs[i]), null);
+                    verifiedVals[i] = tgtVals[i];
                 }
-
-                verifiedVals[i] = tgtVals[i];
             }
+
+            if (willEnterLdFromPwm) enteredLdFromPwmMode = true;
+            else if (willExitLdToPwm) enteredLdFromPwmMode = false;
 
             // Return strictly verified/measured values (never unverified targets)
             DimmingState verifiedState = DecodeState(
@@ -1592,7 +1753,15 @@ namespace XiaomiDimming
             {
                 probedGate = eng.EvaluateFirmwareGate(s, dl, st);
                 LastGateResult = probedGate;
-                return eng.ReadSnapshot(s, dl, st);
+                DimmingSnapshot snap = eng.ReadSnapshot(s, dl, st);
+                byte blGpio, blStr;
+                if (!dl.Expired &&
+                    eng.TryReadRegBound(s, DdcCommandPolicy.REG_BL_MODE_GPIO, dl, st, out blGpio) &&
+                    eng.TryReadRegBound(s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, dl, st, out blStr))
+                {
+                    snap = snap.WithBacklightInfo(blGpio, blStr);
+                }
+                return snap;
             });
             if (probedGate != null && res.GateResult == null)
             {

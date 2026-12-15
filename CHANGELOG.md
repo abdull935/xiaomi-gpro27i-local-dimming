@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.3] - 2026-12-15
+
+### Fix OSD-Off Blinding Brightness Bug, Glitch-Free Staged Switching & Faster Toggles
+- **Fixed blinding brightness when OSD Local Dimming is Off:** When the monitor OSD has Local Dimming set to Off, the backlight driver stays in Global PWM mode (`RIU 0x042C bit 2 = 0`) with a stale LD brightness register (`SC2E_4B`). Enabling Local Dimming from the app now reads current brightness (`VCP 0x10`), syncs `SC2E_4B` using the firmware's exact 11-point brightness LUT (`0x10..0xFF`), switches `RIU 0x042C bit 2 -> 1` (LD-SPI zone mode) in its own verified stage, and cleanly restores `bit 2 -> 0` when returning to Off so the monitor's OSD brightness slider keeps working natively. When OSD Local Dimming is already On (`bit 2 = 1`), neither register is touched.
+- **Fixed rare ~0.01 s dark flash & transient mid-switch banding:** Replaced the blind 6-register burst with staged verified write ordering (`[SC2E_4B, 78, 79, 3E]` -> `[0x042C]` -> `[4A, 8C]` -> `[87, 49]` when enabling; `[87, 49]` -> `[8C, 4A]` -> `[78, 79, 3E, 0x042C]` when disabling) with `12 ms` write pacing and full unified reverse-order rollback.
+- **Faster hotkey switching (OSD-Off & OSD-On):** Reuses `VCP 0x10` brightness reads as a free buffer prime (`NotifyVcpPrimed`), caches `RIU 0x042C` preserved GPIO bits on startup/wake (`WarmStatus`), and tunes read wait timing (`6 ms` first-try ramp).
+- **Expanded `probe` diagnostics:** Read-only `probe` output now includes `BL Mode/Str : RIU_042C=0x.. (bit2=.., ..) SC2E_4B=0x..`.
+- **22 automated self-tests:** Added Test #21 (OSD-Off handoff, LUT vectors, policy bounds, rollback, OSD-On no-op) and Test #22 (zero dark-flash & bright-flash intermediate states across 1,000+ transitions at 30% packet drops).
+
 ## [1.2.2] - 2026-12-15
 
 ### Redmi G Pro 27 (`XMIB015`, `1.0.19`) Full Switching Support

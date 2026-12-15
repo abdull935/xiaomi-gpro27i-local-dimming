@@ -249,6 +249,12 @@ namespace XiaomiDimming
             {
                 stdout.WriteLine(string.Format("LD State    : {0}", res.Snapshot.State.ToString().ToUpperInvariant()));
                 stdout.WriteLine(string.Format("LD Regs     : [{0}]", res.Snapshot.FormatRegisters()));
+                if (res.Snapshot.HasBacklightInfo)
+                {
+                    int bit2 = (res.Snapshot.BlModeGpio & 0x04) != 0 ? 1 : 0;
+                    stdout.WriteLine(string.Format("BL Mode/Str : RIU_042C=0x{0:X2} (bit2={1}, {2}) SC2E_4B=0x{3:X2}",
+                        res.Snapshot.BlModeGpio, bit2, bit2 == 1 ? "LD-SPI" : "Global-PWM", res.Snapshot.GlobalStrength));
+                }
             }
             if (res.Stats != null)
             {

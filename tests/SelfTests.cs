@@ -963,6 +963,203 @@ namespace XiaomiDimming
                 "Override mode should allow testing once panel + SC2E sanity pass");
         }
 
+        // =====================================================================
+        // Test 21: OSD-Off Backlight Mode Handoff (RIU 0x042C bit 2 + SC2E_4B)
+        // =====================================================================
+        private static void TestOsdOffBacklightModeHandoff()
+        {
+            // A. Policy enforcement: SC2E_4B minimum 0x10 and RIU 0x042C bit-2-only mask
+            AssertThrows<PolicyViolationException>(
+                () => DdcCommandPolicy.CheckWrite(DdcCommandPolicy.REG_GLOBAL_STRENGTH, 0x00, 0xFF),
+                "SC2E_4B = 0x00 black screen must be blocked");
+            AssertThrows<PolicyViolationException>(
+                () => DdcCommandPolicy.CheckWrite(DdcCommandPolicy.REG_GLOBAL_STRENGTH, 0x0F, 0xFF),
+                "SC2E_4B = 0x0F below LUT floor must be blocked");
+            DdcCommandPolicy.CheckWrite(DdcCommandPolicy.REG_GLOBAL_STRENGTH, 0x10, 0xFF);
+            DdcCommandPolicy.CheckWrite(DdcCommandPolicy.REG_GLOBAL_STRENGTH, 0x7A, 0xFF);
+            DdcCommandPolicy.CheckWrite(DdcCommandPolicy.REG_GLOBAL_STRENGTH, 0xFF, 0x7A);
+
+            AssertThrows<PolicyViolationException>(
+                () => DdcCommandPolicy.CheckWrite(DdcCommandPolicy.REG_BL_MODE_GPIO, 0xF0, 0xF1),
+                "RIU 0x042C modifying bit 0 must be blocked");
+            AssertThrows<PolicyViolationException>(
+                () => DdcCommandPolicy.CheckWrite(DdcCommandPolicy.REG_BL_MODE_GPIO, 0xFD, 0xF1),
+                "RIU 0x042C modifying bit 3 must be blocked");
+            DdcCommandPolicy.CheckWrite(DdcCommandPolicy.REG_BL_MODE_GPIO, 0xF5, 0xF1);
+            DdcCommandPolicy.CheckWrite(DdcCommandPolicy.REG_BL_MODE_GPIO, 0xF1, 0xF5);
+
+            // B. Firmware LUT exact vectors
+            Assert(DdcCommandPolicy.ComputeLdGlobalStrength(-5) == 0x10, "LUT clamp <0");
+            Assert(DdcCommandPolicy.ComputeLdGlobalStrength(0) == 0x10, "LUT 0%");
+            Assert(DdcCommandPolicy.ComputeLdGlobalStrength(50) == 0x7A, "LUT 50% (live-verified 0x7A)");
+            Assert(DdcCommandPolicy.ComputeLdGlobalStrength(100) == 0xFF, "LUT 100% (live-verified 0xFF)");
+            Assert(DdcCommandPolicy.ComputeLdGlobalStrength(120) == 0xFF, "LUT clamp >100");
+            Assert(DdcCommandPolicy.ComputeLdGlobalStrength(55) == 0x87, "LUT 55% midpoint interpolation");
+
+            // C. OSD-Off monitor (0x042C = 0xF1 bit2=0, stale SC2E_4B = 0xFF, Brightness = 50):
+            //    SetMode(High) must sync SC2E_4B -> 0x7A, set 0x042C -> 0xF5 (bit2=1), switch to High;
+            //    SetMode(Medium) keeps 0x042C = 0xF5; SetMode(Off) restores 0x042C -> 0xF1 (bit2=0)!
+            var fakeOff = new FakeMonitor(2101)
+            {
+                VcpBrightness = 50,
+                WriteDropRate = 0.25,
+                StaleMode = FakeStaleMode.ReplayLastReply
+            };
+            fakeOff.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] = 0xF1;
+            fakeOff.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] = 0xFF;
+
+            var engOff = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep);
+            var sHigh = engOff.SetMode(fakeOff, DimmingState.High, new Deadline(5000), new OpStats());
+            Assert(sHigh.State == DimmingState.High, "OSD-Off -> High failed");
+            Assert(fakeOff.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] == 0x7A,
+                string.Format("Expected SC2E_4B=0x7A at brightness 50, got 0x{0:X2}", fakeOff.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH]));
+            Assert(fakeOff.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF5,
+                string.Format("Expected RIU 0x042C=0xF5 (bit2=1), got 0x{0:X2}", fakeOff.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO]));
+
+            var sMed = engOff.SetMode(fakeOff, DimmingState.Medium, new Deadline(5000), new OpStats());
+            Assert(sMed.State == DimmingState.Medium && fakeOff.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF5,
+                "High -> Medium should remain in LD-SPI mode (0xF5)");
+
+            var sBackOff = engOff.SetMode(fakeOff, DimmingState.Off, new Deadline(5000), new OpStats());
+            Assert(sBackOff.State == DimmingState.Off, "Medium -> Off failed");
+            Assert(fakeOff.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF1,
+                string.Format("Returning to Off must restore RIU 0x042C=0xF1 (bit2=0), got 0x{0:X2}", fakeOff.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO]));
+
+            // D. Transactional rollback restores RIU 0x042C & SC2E_4B if a subsequent SC2E write fails
+            var fakeRb = new FakeMonitor(2102)
+            {
+                VcpBrightness = 50,
+                ForceWriteFailAddress = DdcCommandPolicy.REG_FLOOR2
+            };
+            fakeRb.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] = 0xF1;
+            fakeRb.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] = 0xFF;
+
+            var engRb = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep);
+            engRb.RollbackBudgetMs = 2000;
+            bool threw = false;
+            try { engRb.SetMode(fakeRb, DimmingState.High, new Deadline(300), new OpStats()); }
+            catch (DdcTimeoutException) { threw = true; }
+            Assert(threw, "Expected DdcTimeoutException after clean rollback");
+            Assert(fakeRb.GetExactHardwareState() == DimmingState.Off, "SC2E rollback did not restore Off");
+            Assert(fakeRb.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF1,
+                string.Format("Rollback did not restore RIU 0x042C=0xF1, got 0x{0:X2}", fakeRb.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO]));
+            Assert(fakeRb.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] == 0xFF,
+                string.Format("Rollback did not restore SC2E_4B=0xFF, got 0x{0:X2}", fakeRb.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH]));
+
+            // E. OSD-On monitor (0x042C = 0xF5 bit2=1 already): Off <-> High must NOT touch 0x042C or SC2E_4B
+            var fakeOn = new FakeMonitor(2103) { VcpBrightness = 100 };
+            fakeOn.SetModeRegistersDirectly(DimmingState.High);
+            fakeOn.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] = 0xF5;
+            fakeOn.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] = 0x7A;
+
+            var engOn = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep);
+            engOn.SetMode(fakeOn, DimmingState.Off, new Deadline(3000), new OpStats());
+            Assert(fakeOn.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF5 && fakeOn.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] == 0x7A,
+                "OSD-On -> Off must NOT alter RIU 0x042C or SC2E_4B");
+            engOn.SetMode(fakeOn, DimmingState.High, new Deadline(3000), new OpStats());
+            Assert(fakeOn.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF5 && fakeOn.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] == 0x7A,
+                "OSD-On -> High must NOT alter RIU 0x042C or SC2E_4B");
+        }
+
+        // =====================================================================
+        // Test 22: Glitch-Free Staged Transition Invariant (Zero Dark-Flash States)
+        // =====================================================================
+        private static void TestGlitchFreeStagedTransitions()
+        {
+            var fake = new FakeMonitor(2201)
+            {
+                WriteDropRate = 0.30,
+                StaleMode = FakeStaleMode.ReplayLastReply
+            };
+            int checkedWrites = 0;
+            fake.OnRegWritten = delegate(uint addr, byte val)
+            {
+                checkedWrites++;
+                byte r4a = fake.Regs[DdcCommandPolicy.REG_STRENGTH];
+                byte r8c = fake.Regs[DdcCommandPolicy.REG_ENABLE];
+                byte r78 = fake.Regs[DdcCommandPolicy.REG_GAIN_LO];
+                byte r3e = fake.Regs[DdcCommandPolicy.REG_PARAM2];
+                byte r87 = fake.Regs[DdcCommandPolicy.REG_FLOOR1];
+                byte r49 = fake.Regs[DdcCommandPolicy.REG_FLOOR2];
+
+                bool enabled = (r8c & 0x40) != 0;
+                bool floorZero = (r87 == 0x00 || r49 == 0x00);
+                int gain = (r78 >> 4) & 0x0F;
+                int p2 = r3e & 0x0F;
+
+                // Invariant 1: Whenever LD is enabled, Gain & Param2 MUST already be non-zero
+                if (enabled)
+                {
+                    Assert(gain >= 8 && p2 >= 1,
+                        string.Format("DARK-FLASH VIOLATION: Enable=ON while Gain={0} Param2={1} after writing 0x{2:X8}=0x{3:X2}",
+                            gain, p2, addr, val));
+                }
+
+                // Invariant 2: Whenever either Floor register is 0x00 (black floor),
+                // Strength=FF, Enable=ON, Gain>=8, and Param2>=1 MUST already be active!
+                if (floorZero)
+                {
+                    Assert(r4a == 0xFF && enabled && gain >= 8 && p2 >= 1,
+                        string.Format("DARK-FLASH VIOLATION: Floor=0x00 while 4A={0:X2} 8C={1:X2} 78={2:X2} 3E={3:X2} after writing 0x{4:X8}=0x{5:X2}",
+                            r4a, r8c, r78, r3e, addr, val));
+                }
+            };
+
+            var eng = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep);
+            var rng = new Random(2202);
+            DimmingState[] modes = new DimmingState[] { DimmingState.Off, DimmingState.Low, DimmingState.Medium, DimmingState.High };
+
+            for (int i = 0; i < 1000; i++)
+            {
+                DimmingState target = modes[rng.Next(modes.Length)];
+                var snap = eng.SetMode(fake, target, new Deadline(10000), new OpStats());
+                Assert(snap.State == target && fake.GetExactHardwareState() == target,
+                    "Staged transition mismatch at iter " + i);
+            }
+
+            Assert(checkedWrites > 2500, "Expected >2500 verified hardware writes, got " + checkedWrites);
+
+            // Part B: Same dark-flash + bright-flash invariant starting from OSD-Off (0x042C=0xF1, SC2E_4B=0xFF, Brightness=50)
+            var fakeOsdOff = new FakeMonitor(2203)
+            {
+                VcpBrightness = 50,
+                WriteDropRate = 0.30,
+                StaleMode = FakeStaleMode.ReplayLastReply
+            };
+            fakeOsdOff.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] = 0xF1;
+            fakeOsdOff.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] = 0xFF;
+            fakeOsdOff.OnRegWritten = delegate(uint addr, byte val)
+            {
+                // Bright-flash invariant: bit 2 of RIU 0x042C MUST NEVER be 1 while SC2E_4B is still stale 0xFF!
+                if ((fakeOsdOff.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] & 0x04) != 0)
+                {
+                    Assert(fakeOsdOff.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] == 0x7A,
+                        string.Format("BRIGHT-FLASH VIOLATION: 0x042C bit2=1 while SC2E_4B=0x{0:X2} (expected 0x7A)",
+                            fakeOsdOff.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH]));
+                }
+                bool enabled = (fakeOsdOff.Regs[DdcCommandPolicy.REG_ENABLE] & 0x40) != 0;
+                bool floorZero = (fakeOsdOff.Regs[DdcCommandPolicy.REG_FLOOR1] == 0x00 || fakeOsdOff.Regs[DdcCommandPolicy.REG_FLOOR2] == 0x00);
+                int gain = (fakeOsdOff.Regs[DdcCommandPolicy.REG_GAIN_LO] >> 4) & 0x0F;
+                if (enabled)
+                {
+                    Assert(gain >= 8, "OSD-Off DARK-FLASH VIOLATION: Enable=ON while Gain=" + gain);
+                    Assert((fakeOsdOff.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] & 0x04) != 0,
+                        "OSD-Off BRIGHT-FLASH VIOLATION: Enable=ON while 0x042C bit2=0!");
+                }
+                if (floorZero) Assert(enabled && gain >= 8 && (fakeOsdOff.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] & 0x04) != 0,
+                    "OSD-Off DARK-FLASH VIOLATION: Floor=0x00 before LD+GPIO active");
+            };
+
+            var engOff = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep);
+            for (int i = 0; i < 40; i++)
+            {
+                DimmingState target = (i % 2 == 0) ? DimmingState.High : DimmingState.Off;
+                var snap = engOff.SetMode(fakeOsdOff, target, new Deadline(10000), new OpStats());
+                Assert(snap.State == target, "OSD-Off staged transition failed at iter " + i);
+            }
+            Assert(fakeOsdOff.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF1, "Final Off must restore 0x042C=0xF1");
+        }
+
         private static int Main()
         {
             Console.WriteLine("=== Xiaomi G Pro 27i SelfTests (All Phases + ISR Guard + v1.2) ===");
@@ -986,6 +1183,8 @@ namespace XiaomiDimming
             RunTest("18. MT9800 180Hz VSync ISR Bank-Race Consensus Guard", TestVsyncIsrBankRaceGuard);
             RunTest("19. WarmStatus Read-Only Pre-Warming & Burst-Write Safety", TestWarmStatusAndBurstWrite);
             RunTest("20. EDID Decoder (XMI27B2 / XMIB015) & Verified Model Gate", TestEdidModelsAndXmib015ReadOnly);
+            RunTest("21. OSD-Off Backlight Mode Handoff (RIU 0x042C bit 2 + SC2E_4B)", TestOsdOffBacklightModeHandoff);
+            RunTest("22. Glitch-Free Staged Transition Invariant (Zero Dark-Flash States)", TestGlitchFreeStagedTransitions);
 
             Console.WriteLine("------------------------------------------------------------");
             Console.WriteLine("Result: {0} passed, {1} failed", passed, failed);

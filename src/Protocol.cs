@@ -25,10 +25,21 @@ namespace XiaomiDimming
         public readonly byte R3E;
         public readonly byte R87;
         public readonly byte R49;
+        public readonly bool HasBacklightInfo;
+        public readonly byte BlModeGpio;     // RIU 0x0000042C (bit 2: 0=Global PWM / OSD LD Off, 1=LD SPI)
+        public readonly byte GlobalStrength; // SC2E_4B (0x2E80004B, LD backlight brightness 0x10..0xFF)
 
         public DimmingSnapshot(
             DimmingState state, string gpuVendor, string connector,
             byte r4a, byte r8c, byte r78, byte r79, byte r3e, byte r87, byte r49)
+            : this(state, gpuVendor, connector, r4a, r8c, r78, r79, r3e, r87, r49, false, 0, 0)
+        {
+        }
+
+        public DimmingSnapshot(
+            DimmingState state, string gpuVendor, string connector,
+            byte r4a, byte r8c, byte r78, byte r79, byte r3e, byte r87, byte r49,
+            bool hasBacklightInfo, byte blModeGpio, byte globalStrength)
         {
             State = state;
             GpuVendor = gpuVendor ?? "";
@@ -40,6 +51,17 @@ namespace XiaomiDimming
             R3E = r3e;
             R87 = r87;
             R49 = r49;
+            HasBacklightInfo = hasBacklightInfo;
+            BlModeGpio = blModeGpio;
+            GlobalStrength = globalStrength;
+        }
+
+        public DimmingSnapshot WithBacklightInfo(byte blModeGpio, byte globalStrength)
+        {
+            return new DimmingSnapshot(
+                State, GpuVendor, Connector,
+                R4A, R8C, R78, R79, R3E, R87, R49,
+                true, blModeGpio, globalStrength);
         }
 
         public string FormatRegisters()
@@ -293,17 +315,47 @@ namespace XiaomiDimming
     public static class DdcCommandPolicy
     {
         // Window-relative SC2E scaler register addresses (firmware adds sc_base 0x00102F00)
-        public const uint REG_STRENGTH = 0x2E80004A; // 0x00 = Off, 0xFF = Low/Med/High
-        public const uint REG_ENABLE   = 0x2E80008C; // bit 6 (0x40): 0 = Off, 1 = On
-        public const uint REG_GAIN_LO  = 0x2E800078; // bits 7:4: 0=Off, 8=Low, 11=Med, 15=High
-        public const uint REG_GAIN_HI  = 0x2E800079; // bit 0: 0
-        public const uint REG_PARAM2   = 0x2E80003E; // bits 3:0: 0=Off, 1=Low, 6=Med, 8=High
-        public const uint REG_FLOOR1   = 0x2E800087; // 0xF5 = Off/Low, 0x00 = Med/High
-        public const uint REG_FLOOR2   = 0x2E800049; // 0xF5 = Off/Low, 0x00 = Med/High
+        public const uint REG_STRENGTH        = 0x2E80004A; // 0x00 = Off, 0xFF = Low/Med/High
+        public const uint REG_GLOBAL_STRENGTH = 0x2E80004B; // LD backlight brightness (0x10..0xFF, 0x00 forbidden)
+        public const uint REG_ENABLE          = 0x2E80008C; // bit 6 (0x40): 0 = Off, 1 = On
+        public const uint REG_GAIN_LO         = 0x2E800078; // bits 7:4: 0=Off, 8=Low, 11=Med, 15=High
+        public const uint REG_GAIN_HI         = 0x2E800079; // bit 0: 0
+        public const uint REG_PARAM2          = 0x2E80003E; // bits 3:0: 0=Off, 1=Low, 6=Med, 8=High
+        public const uint REG_FLOOR1          = 0x2E800087; // 0xF5 = Off/Low, 0x00 = Med/High
+        public const uint REG_FLOOR2          = 0x2E800049; // 0xF5 = Off/Low, 0x00 = Med/High
+
+        // Direct volatile RIU backlight-mode GPIO output (bit 23 = 0 bypasses sc_base addition)
+        // bit 2 (0x04): 0 = Global PWM (OSD Local Dimming Off), 1 = Local Dimming SPI zone mode
+        public const uint REG_BL_MODE_GPIO    = 0x0000042C;
 
         // Read-only signature registers
-        public const uint REG_SIG_48   = 0x2E800048;
-        public const uint REG_SIG_B0   = 0x2E8000B0;
+        public const uint REG_SIG_48          = 0x2E800048;
+        public const uint REG_SIG_B0          = 0x2E8000B0;
+
+        // Exact 11-entry firmware Global Strength LUT (0%..100% in 10% steps) from firmware 1.0.0.7
+        private static readonly byte[] LdGlobalStrengthLut = new byte[]
+        {
+            0x10, 0x1F, 0x2E, 0x48, 0x60, 0x7A, 0x94, 0xAE, 0xC8, 0xE2, 0xFF
+        };
+
+        /// <summary>
+        /// Maps VCP 0x10 brightness (0..100) to SC2E_4B [Global Strength] (0x10..0xFF)
+        /// using the monitor firmware's exact 11-point lookup table with linear interpolation.
+        /// </summary>
+        public static byte ComputeLdGlobalStrength(int brightness0To100)
+        {
+            if (brightness0To100 <= 0) return LdGlobalStrengthLut[0];
+            if (brightness0To100 >= 100) return LdGlobalStrengthLut[10];
+
+            int idx = brightness0To100 / 10;
+            int rem = brightness0To100 % 10;
+            int lo = LdGlobalStrengthLut[idx];
+            int hi = LdGlobalStrengthLut[idx + 1];
+            int val = lo + ((hi - lo) * rem + 5) / 10;
+            if (val < 0x10) val = 0x10;
+            if (val > 0xFF) val = 0xFF;
+            return (byte)val;
+        }
 
         public static void CheckI2cAddress(byte addr8Bit)
         {
@@ -317,12 +369,14 @@ namespace XiaomiDimming
         public static bool IsAllowedReadAddress(uint addr)
         {
             return addr == REG_STRENGTH ||
+                   addr == REG_GLOBAL_STRENGTH ||
                    addr == REG_ENABLE ||
                    addr == REG_GAIN_LO ||
                    addr == REG_GAIN_HI ||
                    addr == REG_PARAM2 ||
                    addr == REG_FLOOR1 ||
                    addr == REG_FLOOR2 ||
+                   addr == REG_BL_MODE_GPIO ||
                    addr == REG_SIG_48 ||
                    addr == REG_SIG_B0;
         }
@@ -330,12 +384,14 @@ namespace XiaomiDimming
         public static bool IsAllowedWriteAddress(uint addr)
         {
             return addr == REG_STRENGTH ||
+                   addr == REG_GLOBAL_STRENGTH ||
                    addr == REG_ENABLE ||
                    addr == REG_GAIN_LO ||
                    addr == REG_GAIN_HI ||
                    addr == REG_PARAM2 ||
                    addr == REG_FLOOR1 ||
-                   addr == REG_FLOOR2;
+                   addr == REG_FLOOR2 ||
+                   addr == REG_BL_MODE_GPIO;
         }
 
         /// <summary>
@@ -424,6 +480,13 @@ namespace XiaomiDimming
                 return;
             }
 
+            if (addr == REG_GLOBAL_STRENGTH)
+            {
+                if (val < 0x10)
+                    throw new PolicyViolationException(string.Format("Forbidden value 0x{0:X2} for SC2E_4B (minimum safe brightness is 0x10).", val));
+                return;
+            }
+
             if (addr == REG_FLOOR1 || addr == REG_FLOOR2)
             {
                 if (val != 0x00 && val != 0xF5)
@@ -494,6 +557,14 @@ namespace XiaomiDimming
                         "SC2E_3E write 0x{0:X2} modifies preserved high nibble (pre=0x{1:X2}).", newVal, preReadVal));
                 }
             }
+            else if (addr == REG_BL_MODE_GPIO)
+            {
+                if ((newVal & 0xFB) != (preReadVal & 0xFB))
+                {
+                    throw new PolicyViolationException(string.Format(
+                        "RIU 0x042C write 0x{0:X2} modifies masked GPIO bits outside bit 2 (pre=0x{1:X2}).", newVal, preReadVal));
+                }
+            }
         }
 
         private static uint ReadU32BE(byte[] b, int offset)
@@ -513,6 +584,7 @@ namespace XiaomiDimming
         string Name { get; }
         void ResetSessionState();
         void NotifyTransportFault();
+        void NotifyVcpPrimed();
         bool EnsureReadyForRegRead(IDdcSession session, Deadline deadline, OpStats stats, Action<int> sleep);
     }
 
@@ -531,6 +603,7 @@ namespace XiaomiDimming
 
         public void ResetSessionState() { }
         public void NotifyTransportFault() { }
+        public void NotifyVcpPrimed() { }
 
         public bool EnsureReadyForRegRead(IDdcSession session, Deadline deadline, OpStats stats, Action<int> sleep)
         {
@@ -595,6 +668,14 @@ namespace XiaomiDimming
         public void NotifyTransportFault()
         {
             needHardPrime = true;
+        }
+
+        public void NotifyVcpPrimed()
+        {
+            // A valid VCP Get reply (6E 88 ...) just overwrote offset 0 of the monitor TX buffer,
+            // so the next register read cannot possibly alias a stale 6E 81 reply.
+            needHardPrime = false;
+            readsSinceHardPrime = 0;
         }
 
         public bool EnsureReadyForRegRead(IDdcSession session, Deadline deadline, OpStats stats, Action<int> sleep)

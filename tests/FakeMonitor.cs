@@ -35,6 +35,7 @@ namespace XiaomiDimming
         // One-shot VSync ISR wrong-bank read glitch injection (models MT9800 0x0542B0 non-atomic bank switch)
         public uint OneShotReadGlitchAddr = 0;
         public byte OneShotReadGlitchVal = 0;
+        public Action<uint, byte> OnRegWritten = null;
 
         // Configurable identity / firmware profile
         public string PanelIdString = KnownFirmware.ExpectedPanelSubstring;
@@ -65,15 +66,17 @@ namespace XiaomiDimming
             EdidModel = "XMI27B2";
 
             // Real Xiaomi G Pro 27i Off snapshot + signature registers
-            Regs[DdcCommandPolicy.REG_STRENGTH] = 0x00;
-            Regs[DdcCommandPolicy.REG_ENABLE]   = 0x00;
-            Regs[DdcCommandPolicy.REG_GAIN_LO]  = 0x03; // Preserved low nibble 0x03
-            Regs[DdcCommandPolicy.REG_GAIN_HI]  = 0x24; // Preserved upper bits 0x24
-            Regs[DdcCommandPolicy.REG_PARAM2]   = 0x80; // Preserved high nibble 0x80
-            Regs[DdcCommandPolicy.REG_FLOOR1]   = 0xF5;
-            Regs[DdcCommandPolicy.REG_FLOOR2]   = 0xF5;
-            Regs[DdcCommandPolicy.REG_SIG_48]   = 0xFF;
-            Regs[DdcCommandPolicy.REG_SIG_B0]   = 0xFF;
+            Regs[DdcCommandPolicy.REG_STRENGTH]        = 0x00;
+            Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] = 0xFF;
+            Regs[DdcCommandPolicy.REG_ENABLE]          = 0x00;
+            Regs[DdcCommandPolicy.REG_GAIN_LO]         = 0x03; // Preserved low nibble 0x03
+            Regs[DdcCommandPolicy.REG_GAIN_HI]         = 0x24; // Preserved upper bits 0x24
+            Regs[DdcCommandPolicy.REG_PARAM2]          = 0x80; // Preserved high nibble 0x80
+            Regs[DdcCommandPolicy.REG_FLOOR1]          = 0xF5;
+            Regs[DdcCommandPolicy.REG_FLOOR2]          = 0xF5;
+            Regs[DdcCommandPolicy.REG_BL_MODE_GPIO]    = 0xF5; // Default OSD-ON LD-SPI mode (bit 2 = 1)
+            Regs[DdcCommandPolicy.REG_SIG_48]          = 0xFF;
+            Regs[DdcCommandPolicy.REG_SIG_B0]          = 0xFF;
 
             // Fill tail of TX buffer with realistic non-6E-81 hardware SRAM bytes observed on XMI27B2
             byte[] tail = new byte[] {
@@ -279,6 +282,7 @@ namespace XiaomiDimming
                 uint addr = ReadU32BE(payload, 2);
                 Regs[addr] = payload[6];
                 RegWritesApplied++;
+                if (OnRegWritten != null) OnRegWritten(addr, payload[6]);
                 // CC A7 produces no meaningful reply (does not touch TX buffer)
                 return true;
             }
