@@ -74,8 +74,8 @@ You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (appe
 
 | Component | Status | Notes |
 |---|---|---|
-| **Monitor** | **Xiaomi G Pro 27i (`XMI27B2`)** | Strictly verified by 12-byte EDID header (`00 FF FF FF FF FF FF 00 61 A9 B2 27`) |
-| **Firmware** | **Verified on `1.0.0.7`** | Only firmware fingerprints listed in `KnownFirmware.VerifiedProfiles` allow writes. All other firmware runs in **read-only mode** (`probe` / `status` only). Advanced escape hatch: `allow_unknown_firmware=true` in `%AppData%\XiaomiDimming\config.txt` (skips VCP fingerprint only — never skips panel string or `SC2E` sanity checks). |
+| **Monitor** | **Xiaomi G Pro 27i (`XMI27B2`) & Redmi G Pro 27 CN (`XMIB015`)** | Strictly verified by 12-byte EDID header (`00 FF FF FF FF FF FF 00 61 A9 B2 27` or `15 B0`) |
+| **Firmware** | **Verified on `1.0.0.7` (`XMI27B2`) & `1.0.19` (`XMIB015`)** | Only EDID + firmware fingerprints listed in `KnownFirmware.VerifiedProfiles` allow writes. All other firmware runs in **read-only mode** (`probe` / `status` only). Advanced escape hatch: `allow_unknown_firmware=true` in `%AppData%\XiaomiDimming\config.txt` (skips VCP/EDID fingerprint only — never skips panel string or `SC2E` sanity checks). |
 | **AMD GPUs** | **Hardware-verified** | Tested on Radeon RX 9070 XT over **DisplayPort 180Hz** and **HDMI** (`atiadlxx.dll`) |
 | **NVIDIA GPUs** | **Experimental — not hardware-verified** | Implemented via `nvapi64.dll` (`NvAPI_I2CWrite`/`Read`), gated behind checksum-validated address probing + bound VCP round-trip + firmware gate before any write. Community testing welcome via `.\XiaomiDimming.exe probe \| Out-Host`! |
 | **Intel GPUs** | **Not supported** | Monitors connected directly to Intel integrated or discrete graphics outputs are **not supported**. |
@@ -95,7 +95,7 @@ This utility was **self-reviewed** (not externally audited); see **[SECURITY.md]
 
 - **Pure user-mode .NET 4.8 x64 binary** — zero kernel drivers (no `WinRing0.sys`), zero process memory access/injection, zero `SetWindowsHookEx` hooks, zero screen overlays, zero network traffic.
 - **Anti-DLL Hijacking** — loads `atiadlxx.dll` and `nvapi64.dll` strictly from `C:\Windows\System32` via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
-- **Transparent source** — dependency-free C# source in [`src/`](src/) with 19 automated simulated-monitor safety tests in [`tests/`](tests/).
+- **Transparent source** — dependency-free C# source in [`src/`](src/) with 20 automated simulated-monitor safety tests in [`tests/`](tests/).
 
 > **Windows SmartScreen note:** Because this is a free, open-source, unsigned binary (no EV code-signing certificate), Windows Defender SmartScreen may warn on first download. You can inspect [`src/`](src/) and build locally.
 >

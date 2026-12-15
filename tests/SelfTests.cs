@@ -935,27 +935,32 @@ namespace XiaomiDimming
             Assert(EdidVerifier.FormatPnpId(edidOther) == "XMI9999", "Expected XMI9999 diagnostic decode");
             Assert(EdidVerifier.MatchSupportedModel(edidOther) == null, "Unknown Xiaomi product must not match");
 
-            // XMIB015 (Redmi G Pro 27 CN) MUST allow read-only probe/status, and MUST refuse writes by default
-            // even if its VCP fingerprint & panel string match XMI27B2!
+            // XMIB015 (Redmi G Pro 27 CN, 1.0.19) is verified in VerifiedProfiles and must pass the gate & switch cleanly
             var fakeCn = new FakeMonitor(2001) { EdidModel = "XMIB015" };
             var engCn = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep);
 
             var gateCn = engCn.EvaluateFirmwareGate(fakeCn, new Deadline(3000), new OpStats());
-            Assert(!gateCn.Passed && gateCn.EdidModel == "XMIB015", "XMIB015 must fail default write gate (read-only until verified)");
-            var snapCn = engCn.ReadSnapshot(fakeCn, new Deadline(3000), new OpStats());
-            Assert(snapCn.State == DimmingState.Off, "XMIB015 read-only status must work");
-            Assert(fakeCn.RegWriteAttempts == 0, "XMIB015 probe/status must issue 0 writes");
+            Assert(gateCn.Passed && gateCn.EdidModel == "XMIB015" && gateCn.MatchedProfileName == "Redmi G Pro 27 1.0.19",
+                "XMIB015 must pass verified firmware gate");
+            var snapCn = engCn.SetMode(fakeCn, DimmingState.High, new Deadline(3000), new OpStats());
+            Assert(snapCn.State == DimmingState.High, "XMIB015 SetMode(High) must succeed");
 
+            // Unrecognized EDID model MUST still fail default write gate (read-only, 0 writes) even if VCP/panel match
+            var fakeUnk = new FakeMonitor(2002) { EdidModel = "XMI9999" };
+            var engUnk = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep);
+
+            var gateUnk = engUnk.EvaluateFirmwareGate(fakeUnk, new Deadline(3000), new OpStats());
+            Assert(!gateUnk.Passed && gateUnk.EdidModel == "XMI9999", "Unknown EDID must fail default write gate");
             bool blocked = false;
-            try { engCn.SetMode(fakeCn, DimmingState.High, new Deadline(3000), new OpStats()); }
+            try { engUnk.SetMode(fakeUnk, DimmingState.High, new Deadline(3000), new OpStats()); }
             catch (FirmwareNotVerifiedException) { blocked = true; }
-            Assert(blocked && fakeCn.RegWriteAttempts == 0, "XMIB015 writes must be blocked by default with 0 writes issued");
+            Assert(blocked && fakeUnk.RegWriteAttempts == 0, "Unknown EDID writes must be blocked by default with 0 writes issued");
 
-            // With explicit allow_unknown_firmware=true escape hatch, XMIB015 can test writes (still panel+SC2E gated)
-            var engCnOverride = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, true, NoSleep);
-            var snapOverride = engCnOverride.SetMode(fakeCn, DimmingState.High, new Deadline(3000), new OpStats());
-            Assert(snapOverride.State == DimmingState.High && engCnOverride.CachedGate.UsedUnverifiedOverride,
-                "XMIB015 override mode should allow testing once panel + SC2E sanity pass");
+            // With explicit allow_unknown_firmware=true escape hatch, unknown EDID can test writes (still panel+SC2E gated)
+            var engUnkOverride = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, true, NoSleep);
+            var snapOverride = engUnkOverride.SetMode(fakeUnk, DimmingState.High, new Deadline(3000), new OpStats());
+            Assert(snapOverride.State == DimmingState.High && engUnkOverride.CachedGate.UsedUnverifiedOverride,
+                "Override mode should allow testing once panel + SC2E sanity pass");
         }
 
         private static int Main()
@@ -980,7 +985,7 @@ namespace XiaomiDimming
             RunTest("17. AppSettings AltGr-Safe Defaults & Config Persistence", TestAppSettingsRoundTrip);
             RunTest("18. MT9800 180Hz VSync ISR Bank-Race Consensus Guard", TestVsyncIsrBankRaceGuard);
             RunTest("19. WarmStatus Read-Only Pre-Warming & Burst-Write Safety", TestWarmStatusAndBurstWrite);
-            RunTest("20. EDID Decoder (XMI27B2 / XMIB015) & XMIB015 Read-Only Gate", TestEdidModelsAndXmib015ReadOnly);
+            RunTest("20. EDID Decoder (XMI27B2 / XMIB015) & Verified Model Gate", TestEdidModelsAndXmib015ReadOnly);
 
             Console.WriteLine("------------------------------------------------------------");
             Console.WriteLine("Result: {0} passed, {1} failed", passed, failed);

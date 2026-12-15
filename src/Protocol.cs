@@ -685,9 +685,18 @@ namespace XiaomiDimming
                 0x5605, // VCP 0xC8 (MediaTek/MStar controller)
                 0x45CC, // VCP 0xC6 (Application Enable Key)
                 0x0074  // VCP 0xFD (Vendor-specific code)
+            ),
+            // Captured LIVE via read-only probe on Redmi G Pro 27 CN (XMIB015, 1.0.19, RTX 3070 DP)
+            // across all 4 OSD modes (Off/Low/Medium/High); all 7 SC2E registers match 1.0.0.7 byte-for-byte.
+            new FirmwareFingerprint(
+                "Redmi G Pro 27 1.0.19",
+                "XMIB015",
+                ExpectedPanelSubstring,
+                0x0000,
+                0x5605,
+                0x45CC,
+                0x0074
             )
-            // Note: Redmi G Pro 27 (CN, EDID XMIB015) is intentionally NOT in VerifiedProfiles yet;
-            // it is accepted by EdidVerifier for read-only probe/status until community probe confirms SC2E layout.
         };
     }
 

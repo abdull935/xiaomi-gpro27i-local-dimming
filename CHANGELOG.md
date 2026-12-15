@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.2] - 2026-12-15
+
+### Redmi G Pro 27 (`XMIB015`, `1.0.19`) Full Switching Support
+- **Enabled out-of-the-box switching for Redmi G Pro 27 CN (`XMIB015`, firmware `1.0.19`):** Community read-only probe across all 4 OSD modes (`Off / Low / Medium / High`) confirmed identical panel string (`MST9U5_PanelCMIM236HGJ_L21`), VCP fingerprint (`C9=0x0000`, `C8=0x5605`, `C6=0x45CC`, `FD=0x0074`), `SC2E` signature (`48=0xFF`, `B0=0xFF`, `79=0x24`), and exact byte-for-byte `SC2E` register layout across all 4 modes. Added `"Redmi G Pro 27 1.0.19"` (`XMIB015`) to `KnownFirmware.VerifiedProfiles`.
+- **Updated Test #20 & README:** Verifies both `XMI27B2` and `XMIB015` pass the firmware gate while unrecognized EDIDs remain strictly read-only. NVIDIA remains labeled Experimental pending community write confirmation.
+
 ## [1.2.1] - 2026-12-15
 
 ### Redmi G Pro 27 (`XMIB015`) Read-Only Support & Diagnostics
