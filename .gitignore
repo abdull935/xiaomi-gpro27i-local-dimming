@@ -13,8 +13,10 @@ out2/
 *.rom
 *.log
 
-# IDE / OS junk
+# IDE / OS / Python junk
 .vs/
 *.user
 Thumbs.db
 desktop.ini
+__pycache__/
+*.pyc

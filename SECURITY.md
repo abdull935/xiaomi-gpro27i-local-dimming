@@ -6,7 +6,7 @@
 
 ## 1. Threat Model & Scope
 
-`XiaomiDimming` is a local, offline Windows user-mode utility that controls Mini LED Local Dimming on verified **Xiaomi G Pro 27i** (`XMI27B2`) and **Redmi G Pro 27 CN** (`XMIB015`) monitors over DDC/CI.
+`XiaomiDimming` is a local, offline user-mode utility (Windows & Linux) that controls Mini LED Local Dimming on verified **Xiaomi G Pro 27i** (`XMI27B2`) and **Redmi G Pro 27 CN** (`XMIB015`) monitors over DDC/CI.
 
 Because it writes undocumented MediaTek/MStar scaler registers over DDC/CI, the primary safety risks are:
 1. Sending vendor commands to the **wrong monitor** or an **incompatible firmware revision**.
@@ -51,7 +51,7 @@ Every outgoing I2C address and DDC/CI payload passes through `DdcCommandPolicy` 
 
 ## 3. Multi-Layer Hardware Guardrails
 
-1. **Strict 12-byte EDID Verification:** Both AMD and NVIDIA backends match `00 FF FF FF FF FF FF 00 61 A9 B2 27` (`XMI27B2`) or `00 FF FF FF FF FF FF 00 61 A9 15 B0` (`XMIB015`) before opening a session.
+1. **Strict 12-byte EDID Verification:** Windows AMD (ADL), NVIDIA (NVAPI), Intel (IGCL), and Linux (`/dev/i2c-*`) backends match `00 FF FF FF FF FF FF 00 61 A9 B2 27` (`XMI27B2`) or `00 FF FF FF FF FF FF 00 61 A9 15 B0` (`XMIB015`) via read-only EDID reads before opening a session.
 2. **Request-Bound Register Reads:** Every register read runs through `TryReadRegBound` with `IBufferPrimer` (`AdaptiveProbeOrPrimeBufferPrimer` / `VcpBufferPrimer`), eliminating silent stale-reply aliasing (`0` wrong reads across `200,000` simulated reads under 30% packet drops and worst-case `ReplayLastReply`).
 3. **Multi-Factor Firmware Gate:** Before any write in a session, `EvaluateFirmwareGate` verifies:
    - Panel string via chunked 16+16 `CMD 0xCC 0x36` (`MST9U5_PanelCMIM236HGJ_L21`, XOR checksum verified) — **never skippable**.
@@ -64,11 +64,12 @@ Every outgoing I2C address and DDC/CI payload passes through `DdcCommandPolicy` 
 
 ## 4. Windows Host & Anti-Cheat Safety
 
-- **No kernel drivers:** Pure user-mode .NET Framework 4.8 x64 binary (`XiaomiDimming.exe`). Zero `.sys` drivers (no `WinRing0.sys`).
-- **No process injection or input hooks:** Zero `OpenProcess`, `ReadProcessMemory`, `WriteProcessMemory`, `SetWindowsHookEx`, or screen overlays. Uses standard OS-managed `RegisterHotKey`.
+- **No kernel drivers:** Pure user-mode .NET Framework 4.8 x64 binary (`XiaomiDimming.exe`, `asInvoker` / `uiAccess="false"`) and pure Python 3 Linux bundles. Zero `.sys` drivers (no `WinRing0.sys`).
+- **No process injection or input hooks:** Zero `OpenProcess`, `ReadProcessMemory`, `WriteProcessMemory`, `SetWindowsHookEx`, or screen overlays. Uses standard OS-managed `RegisterHotKey` and read-only `user32.dll` DisplayConfig HDR queries.
 - **No network access:** Zero HTTP/socket calls, zero telemetry, zero auto-updater.
-- **Anti-DLL Hijacking:** `atiadlxx.dll` and `nvapi64.dll` are loaded exclusively via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` (`0x800`), so a malicious DLL placed next to the `.exe` in `Downloads` is ignored.
-- **Deterministic Releases & CI:** Release binaries are compiled via SDK-style `.csproj` with `<Deterministic>true</Deterministic>`, verified by dual clean builds with identical SHA-256 digests in GitHub Actions, with least-privilege permissions and build provenance attestation.
+- **Anti-DLL Hijacking:** `atiadlxx.dll`, `nvapi64.dll`, and `ControlLib.dll` are loaded exclusively via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` (`0x800`), so a malicious DLL placed next to the `.exe` in `Downloads` is ignored.
+- **Intel IGCL Elevation Scope:** Intel's Windows driver (`ControlLib.dll`) enforces Administrator privileges for raw I2C writes; `app.manifest` stays `asInvoker` so AMD and NVIDIA users never run elevated, while Intel users opt in via 1-click **Restart as Administrator** and a standard Windows Task Scheduler logon task (`XiaomiDimmingAutoStart`) when **Start with Windows** is checked.
+- **Deterministic Releases & CI:** Windows and Linux release binaries (`XiaomiDimming.exe`, `xiaomi-dimming-linux`, `xiaomi-dimming-linux-gui`) are verified by dual clean builds with identical SHA-256 digests in GitHub Actions, with least-privilege permissions and build provenance attestation.
 
 > **Anti-cheat note:** Anti-cheat vendors control their own detection policies and can flag any third-party tool at any time. Use at your own discretion.
 

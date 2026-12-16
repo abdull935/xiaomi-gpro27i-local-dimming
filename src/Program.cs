@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -170,8 +172,10 @@ namespace XiaomiDimming
         private readonly MessageWindow msgWindow;
         private readonly NotifyIcon trayIcon;
         private readonly ContextMenuStrip menu;
-        private readonly Font menuFont;
-        private readonly Font boldFont;
+        private Font menuFont;
+        private Font boldFont;
+        private float currentMenuFontPt = 9.0f;
+        private float currentMenuUiScale = 1.0f;
 
         private readonly ToolStripMenuItem statusItem;
         private readonly ToolStripMenuItem toggleItem;
@@ -179,6 +183,9 @@ namespace XiaomiDimming
         private readonly ToolStripMenuItem medItem;
         private readonly ToolStripMenuItem lowItem;
         private readonly ToolStripMenuItem offItem;
+        private readonly ToolStripMenuItem targetParent;
+        private readonly ToolStripMenuItem hotkeyParent;
+        private readonly ToolStripMenuItem leftClickParent;
         private readonly ToolStripMenuItem targetHighItem;
         private readonly ToolStripMenuItem targetMedItem;
         private readonly ToolStripMenuItem leftClickToggleItem;
@@ -190,6 +197,7 @@ namespace XiaomiDimming
         private readonly ToolStripMenuItem refreshItem;
         private readonly ToolStripMenuItem copyDiagItem;
         private readonly ToolStripMenuItem customHotkeyItem;
+        private readonly ToolStripMenuItem restartAdminItem;
         private readonly ToolStripMenuItem exitItem;
         private readonly Dictionary<string, ToolStripMenuItem> hotkeyMenuItems = new Dictionary<string, ToolStripMenuItem>();
 
@@ -223,7 +231,28 @@ namespace XiaomiDimming
         private bool startupRetryUsed = false;
         private bool safetyBalloonShownThisSession = false;
         private bool hotkeyConflict = false;
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr minSize, IntPtr maxSize);
+
+        private static void TrimWorkingSet()
+        {
+            try
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false);
+                SetProcessWorkingSetSize(GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1));
+            }
+            catch { }
+        }
+
+        private bool hasTrimmedAfterWarmup = false;
+        private bool intelNeedsAdmin = false;
+        private bool cachedStartupEnabled = false;
+        private bool allowMenuCloseOnClick = false;
         private int busyFlag = 0;
+        private volatile bool silentBusy = false;
         private int eventRefreshGen = 0;
         private volatile bool isDisposing = false;
         private bool exitRequested = false;
@@ -240,80 +269,104 @@ namespace XiaomiDimming
                 "Tray app starting (hotkey={0}, enforce={1}, left_click={2}, allow_unknown_firmware={3}).",
                 settings.HotkeyId, settings.EnforceMode, settings.LeftClick, settings.AllowUnknownFirmware));
 
-            menuFont = new Font("Segoe UI", 8.6f);
-            boldFont = new Font("Segoe UI", 8.6f, FontStyle.Bold);
+            menuFont = CreatePreferredUiFont(9.0f, FontStyle.Regular);
+            boldFont = CreatePreferredUiFont(9.0f, FontStyle.Regular);
 
-            iconHigh    = IconFactory.CreateStatusIcon(Color.FromArgb(255, 195, 40),  Color.FromArgb(255, 248, 220), true,  false);
-            iconMed     = IconFactory.CreateStatusIcon(Color.FromArgb(235, 155, 45),  Color.FromArgb(255, 238, 200), true,  true);
-            iconOff     = IconFactory.CreateStatusIcon(Color.FromArgb(148, 158, 174), Color.FromArgb(88, 96, 112),   false, false);
-            iconBusy    = IconFactory.CreateStatusIcon(Color.FromArgb(75, 180, 255),  Color.FromArgb(225, 244, 255), true,  false);
-            iconUnknown = IconFactory.CreateStatusIcon(Color.FromArgb(220, 95, 95),   Color.FromArgb(140, 60, 60),   false, false);
+            // Crisp 64x64 anti-aliased tray icons matching the Linux GUI icon language
+            iconHigh    = IconFactory.CreateStatusIcon(Color.FromArgb(38, 30, 18), Color.FromArgb(245, 166, 35), Color.FromArgb(255, 196, 61), true,  false);
+            iconMed     = IconFactory.CreateStatusIcon(Color.FromArgb(38, 30, 18), Color.FromArgb(235, 155, 45), Color.FromArgb(248, 178, 56), true,  true);
+            iconOff     = IconFactory.CreateOffIcon();
+            iconBusy    = IconFactory.CreateStatusIcon(Color.FromArgb(20, 34, 52), Color.FromArgb(56, 152, 255), Color.FromArgb(105, 188, 255), true, false);
+            iconUnknown = IconFactory.CreateErrorIcon();
 
             menu = new ContextMenuStrip
             {
                 Font = menuFont,
                 ShowImageMargin = false,
                 ShowCheckMargin = true,
-                Padding = new Padding(3)
+                Padding = new Padding(4, 6, 4, 8)
             };
+            menu.HandleCreated += delegate { NativeDwm.ApplyRoundedCorners(menu.Handle, ThemePalette.Resolve(settings.Theme).MenuBorder); };
             menu.Opening += OnMenuOpening;
-            menu.Opened += delegate { NativeDwm.ApplyRoundedCorners(menu.Handle); };
+            menu.Opened += delegate
+            {
+                var borderCol = ThemePalette.Resolve(settings.Theme).MenuBorder;
+                NativeDwm.ApplyRoundedCorners(menu.Handle, borderCol);
+                try { menu.BeginInvoke(new MethodInvoker(delegate { if (menu.IsHandleCreated) NativeDwm.ApplyRoundedCorners(menu.Handle, borderCol); })); }
+                catch { }
+            };
+            menu.Closing += OnMenuClosing;
+            menu.Closed += delegate { TrimWorkingSet(); };
 
             statusItem = MakeMenuItem("Checking...", boldFont, false, null);
+            statusItem.Tag = "dot:busy";
+            restartAdminItem = MakeMenuItem("Restart as Administrator", boldFont, true, (s, e) => RestartAsAdministrator());
+            restartAdminItem.Tag = "shield";
+            restartAdminItem.Visible = false;
             toggleItem = MakeMenuItem("Toggle (Off \u2194 High)", boldFont, true, (s, e) => TriggerToggle());
+            toggleItem.Tag = "toggle";
 
-            highItem = MakeMenuItem("High",   menuFont, true, (s, e) => TriggerSetMode(DimmingState.High));
-            medItem  = MakeMenuItem("Medium", menuFont, true, (s, e) => TriggerSetMode(DimmingState.Medium));
-            lowItem  = MakeMenuItem("Low",    menuFont, true, (s, e) => TriggerSetMode(DimmingState.Low));
-            offItem  = MakeMenuItem("Off",    menuFont, true, (s, e) => TriggerSetMode(DimmingState.Off));
+            highItem = MakeRadioItem("High",   menuFont, (s, e) => TriggerSetMode(DimmingState.High));
+            medItem  = MakeRadioItem("Medium", menuFont, (s, e) => TriggerSetMode(DimmingState.Medium));
+            lowItem  = MakeRadioItem("Low",    menuFont, (s, e) => TriggerSetMode(DimmingState.Low));
+            offItem  = MakeRadioItem("Off",    menuFont, (s, e) => TriggerSetMode(DimmingState.Off));
 
-            var targetParent = MakeMenuItem("Toggle Target", menuFont, true, null);
-            targetHighItem = MakeMenuItem("High (Off \u2194 High)",     menuFont, true, (s, e) => SetToggleTarget(DimmingState.High));
-            targetMedItem  = MakeMenuItem("Medium (Off \u2194 Medium)", menuFont, true, (s, e) => SetToggleTarget(DimmingState.Medium));
+            targetParent = MakeMenuItem("Toggle Target", menuFont, true, null);
+            targetHighItem = MakeRadioItem("High (Off \u2194 High)",     menuFont, (s, e) => SetToggleTarget(DimmingState.High));
+            targetMedItem  = MakeRadioItem("Medium (Off \u2194 Medium)", menuFont, (s, e) => SetToggleTarget(DimmingState.Medium));
             targetParent.DropDownItems.AddRange(new ToolStripItem[] { targetHighItem, targetMedItem });
 
-            var leftClickParent = MakeMenuItem("Left-Click Action", menuFont, true, null);
-            leftClickToggleItem = MakeMenuItem("Toggle Local Dimming", menuFont, true, (s, e) => SetLeftClickAction(LeftClickAction.Toggle));
-            leftClickMenuItem   = MakeMenuItem("Open Menu",            menuFont, true, (s, e) => SetLeftClickAction(LeftClickAction.Menu));
+            leftClickParent = MakeMenuItem("Left-Click Action", menuFont, true, null);
+            leftClickToggleItem = MakeRadioItem("Toggle Local Dimming", menuFont, (s, e) => SetLeftClickAction(LeftClickAction.Toggle));
+            leftClickMenuItem   = MakeRadioItem("Open Menu",            menuFont, (s, e) => SetLeftClickAction(LeftClickAction.Menu));
             leftClickParent.DropDownItems.AddRange(new ToolStripItem[] { leftClickToggleItem, leftClickMenuItem });
 
-            var hotkeyParent = MakeMenuItem("Global Hotkey", menuFont, true, null);
+            hotkeyParent = MakeMenuItem("Global Hotkey", menuFont, true, null);
             foreach (var p in Presets)
             {
                 var preset = p;
-                var mi = MakeMenuItem(preset.Label, menuFont, true, (s, e) => SelectHotkey(preset.Id));
+                var mi = MakeRadioItem(preset.Label, menuFont, (s, e) => SelectHotkey(preset.Id));
                 hotkeyMenuItems[preset.Id] = mi;
                 hotkeyParent.DropDownItems.Add(mi);
             }
             hotkeyParent.DropDownItems.Add(MakeMenuSeparator());
-            customHotkeyItem = MakeMenuItem("Custom...", menuFont, true, (s, e) => OpenCustomHotkeyDialog());
+            customHotkeyItem = MakeRadioItem("Custom...", menuFont, (s, e) => OpenCustomHotkeyDialog());
             hotkeyParent.DropDownItems.Add(customHotkeyItem);
 
-            enforceItem = MakeMenuItem("Enforce Chosen Mode", menuFont, true, (s, e) =>
+            enforceItem = MakeCheckItem("Enforce Chosen Mode", menuFont, (s, e) =>
             {
                 settings.EnforceMode = !settings.EnforceMode;
+                bool isHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
                 if (settings.EnforceMode && currentState != DimmingState.Unknown)
-                    settings.DesiredMode = currentState;
+                    settings.SetDesiredMode(isHdr, currentState);
                 settings.Save();
-                XiaomiMonitorController.Log.Info("EnforceMode toggled to " + settings.EnforceMode + " (desired=" + settings.DesiredMode + ").");
+                XiaomiMonitorController.Log.Info(string.Format(
+                    "EnforceMode toggled to {0} (SDR={1}, HDR={2}, active={3}).",
+                    settings.EnforceMode, settings.DesiredModeSdr, settings.DesiredModeHdr, isHdr ? "HDR" : "SDR"));
                 SyncUi();
             });
 
             themeToggleItem = MakeMenuItem("Light Theme", menuFont, true, (s, e) => ToggleTheme());
+            themeToggleItem.Tag = "theme-light";
 
-            notifyItem = MakeMenuItem("Show Popups", menuFont, true, (s, e) =>
+            notifyItem = MakeCheckItem("Show Popups", menuFont, (s, e) =>
             {
                 settings.ShowNotifications = !settings.ShowNotifications;
                 settings.Save();
                 SyncUi();
             });
 
-            startupItem  = MakeMenuItem("Start with Windows", menuFont, true, (s, e) => ToggleStartup());
+            startupItem  = MakeCheckItem("Start with Windows", menuFont, (s, e) => ToggleStartup());
             refreshItem  = MakeMenuItem("Refresh Status",     menuFont, true, (s, e) => TriggerRefresh(false));
+            refreshItem.Tag = "refresh";
             copyDiagItem = MakeMenuItem("Copy Diagnostics",   menuFont, true, (s, e) => CopyDiagnosticsToClipboard());
+            copyDiagItem.Tag = "copy";
             exitItem     = MakeMenuItem("Exit",               menuFont, true, (s, e) => RequestGracefulExit());
+            exitItem.Tag = "exit";
+            exitItem.Margin = new Padding(0, 0, 0, 1);
 
             var settingsParent = MakeMenuItem("Settings", menuFont, true, null);
+            settingsParent.Tag = "settings";
             settingsParent.DropDownItems.Add(targetParent);
             settingsParent.DropDownItems.Add(hotkeyParent);
             settingsParent.DropDownItems.Add(leftClickParent);
@@ -327,6 +380,7 @@ namespace XiaomiDimming
             settingsParent.DropDownItems.Add(copyDiagItem);
 
             menu.Items.Add(statusItem);
+            menu.Items.Add(restartAdminItem);
             menu.Items.Add(MakeMenuSeparator());
             menu.Items.Add(toggleItem);
             menu.Items.Add(MakeMenuSeparator());
@@ -339,7 +393,7 @@ namespace XiaomiDimming
             menu.Items.Add(MakeMenuSeparator());
             menu.Items.Add(exitItem);
 
-            AttachSubmenuCornerHooks(menu);
+            AttachSubmenuHooks(menu);
 
             trayIcon = new NotifyIcon
             {
@@ -368,16 +422,44 @@ namespace XiaomiDimming
             TriggerRefresh(true);
         }
 
+        private static Font CreatePreferredUiFont(float sizePt, FontStyle style)
+        {
+            // Prefer Windows 11 optical-size "Segoe UI Variable Text" when installed; cleanly falls back to "Segoe UI" on Windows 10.
+            try
+            {
+                var f = new Font("Segoe UI Variable Text", sizePt, style);
+                if (string.Equals(f.Name, "Segoe UI Variable Text", StringComparison.OrdinalIgnoreCase))
+                    return f;
+                f.Dispose();
+            }
+            catch { }
+            return new Font("Segoe UI", sizePt, style);
+        }
+
         private static ToolStripMenuItem MakeMenuItem(string text, Font font, bool enabled, EventHandler onClick)
         {
             var mi = new ToolStripMenuItem(text)
             {
                 Font = font,
                 Enabled = enabled,
-                Padding = new Padding(4, 1, 4, 1),
+                Padding = new Padding(2, 2, 10, 2),
                 Margin = new Padding(0)
             };
             if (onClick != null) mi.Click += onClick;
+            return mi;
+        }
+
+        private static ToolStripMenuItem MakeRadioItem(string text, Font font, EventHandler onClick)
+        {
+            var mi = MakeMenuItem(text, font, true, onClick);
+            mi.Tag = "radio";
+            return mi;
+        }
+
+        private static ToolStripMenuItem MakeCheckItem(string text, Font font, EventHandler onClick)
+        {
+            var mi = MakeMenuItem(text, font, true, onClick);
+            mi.Tag = "check";
             return mi;
         }
 
@@ -387,20 +469,58 @@ namespace XiaomiDimming
             {
                 AutoSize = false,
                 Height = 5,
-                Margin = new Padding(0)
+                Margin = new Padding(0, 1, 0, 1)
             };
         }
 
-        private static void AttachSubmenuCornerHooks(ToolStrip strip)
+        private void OnMenuClosing(object sender, ToolStripDropDownClosingEventArgs e)
+        {
+            // Keep the menu open when clicking items inside (e.g., Dark/Light Theme, modes, checkboxes),
+            // while still closing immediately when clicking anywhere outside, pressing Escape, or clicking Exit/Custom.
+            if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked && !allowMenuCloseOnClick)
+            {
+                e.Cancel = true;
+            }
+        }
+
+        private void CloseMenuExplicitly()
+        {
+            allowMenuCloseOnClick = true;
+            try { menu.Close(ToolStripDropDownCloseReason.CloseCalled); }
+            finally { allowMenuCloseOnClick = false; }
+        }
+
+        private void AttachSubmenuHooks(ToolStrip strip)
         {
             foreach (ToolStripItem item in strip.Items)
             {
                 var mi = item as ToolStripMenuItem;
                 if (mi != null && mi.HasDropDownItems)
                 {
+                    var parentItem = mi;
                     var dd = mi.DropDown;
-                    dd.Opened += delegate { NativeDwm.ApplyRoundedCorners(dd.Handle); };
-                    AttachSubmenuCornerHooks(dd);
+                    parentItem.DropDownOpening += delegate
+                    {
+                        try
+                        {
+                            ToolStrip owner = parentItem.Owner;
+                            if (owner != null && owner.IsHandleCreated)
+                            {
+                                Rectangle ownerRect = owner.Bounds;
+                                Rectangle screenArea = Screen.FromRectangle(ownerRect).WorkingArea;
+                                int subWidth = dd.PreferredSize.Width;
+                                // Keep nested submenus on the same monitor instead of spilling onto a display to the right
+                                parentItem.DropDownDirection = (ownerRect.Right + subWidth > screenArea.Right)
+                                    ? ToolStripDropDownDirection.Left
+                                    : ToolStripDropDownDirection.Right;
+                            }
+                        }
+                        catch { }
+                    };
+                    dd.HandleCreated += delegate { NativeDwm.ApplyRoundedCorners(dd.Handle, ThemePalette.Resolve(settings.Theme).MenuBorder); };
+                    dd.Opened += delegate { NativeDwm.ApplyRoundedCorners(dd.Handle, ThemePalette.Resolve(settings.Theme).MenuBorder); };
+                    dd.Closing += OnMenuClosing;
+                    AttachSubmenuHooks(dd);
                 }
             }
         }
@@ -465,21 +585,64 @@ namespace XiaomiDimming
             settings.Save();
         }
 
+        private static bool IsProcessElevated()
+        {
+            try
+            {
+                using (var identity = WindowsIdentity.GetCurrent())
+                {
+                    var principal = new WindowsPrincipal(identity);
+                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch { return false; }
+        }
+
+        private void RestartAsAdministrator()
+        {
+            CloseMenuExplicitly();
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = Application.ExecutablePath,
+                    Arguments = "--restarted",
+                    UseShellExecute = true,
+                    Verb = "runas"
+                };
+                Process.Start(psi);
+                RequestGracefulExit();
+            }
+            catch (Win32Exception)
+            {
+                // User cancelled UAC prompt — stay running quietly
+            }
+            catch (Exception ex)
+            {
+                XiaomiMonitorController.Log.Warn("Restart as Administrator failed: " + ex.Message);
+            }
+        }
+
         private void EnsureStartupPathUpToDate()
         {
+            bool regEnabled = false;
             try
             {
                 using (var key = Registry.CurrentUser.OpenSubKey(RUN_REG_PATH, true))
                 {
-                    if (key == null) return;
-                    string existing = key.GetValue(RUN_VALUE_NAME) as string;
-                    if (string.IsNullOrEmpty(existing)) return;
-
-                    string expected = "\"" + Application.ExecutablePath + "\"";
-                    if (!string.Equals(existing, expected, StringComparison.OrdinalIgnoreCase))
+                    if (key != null)
                     {
-                        key.SetValue(RUN_VALUE_NAME, expected);
-                        XiaomiMonitorController.Log.Info("Updated Start-with-Windows registry path after executable move.");
+                        string existing = key.GetValue(RUN_VALUE_NAME) as string;
+                        if (!string.IsNullOrEmpty(existing))
+                        {
+                            regEnabled = true;
+                            string expected = "\"" + Application.ExecutablePath + "\"";
+                            if (!string.Equals(existing, expected, StringComparison.OrdinalIgnoreCase))
+                            {
+                                key.SetValue(RUN_VALUE_NAME, expected);
+                                XiaomiMonitorController.Log.Info("Updated Start-with-Windows registry path after executable move.");
+                            }
+                        }
                     }
                 }
             }
@@ -487,6 +650,36 @@ namespace XiaomiDimming
             {
                 XiaomiMonitorController.Log.Warn("Could not verify startup registry path: " + ex.Message);
             }
+
+            bool taskEnabled = false;
+            // Avoid spawning schtasks.exe unnecessarily on non-elevated AMD/NVIDIA setups already using HKCU Run.
+            if (!regEnabled || IsProcessElevated())
+            {
+                try
+                {
+                    string taskCmd;
+                    if (StartupTaskHelper.TryGetTaskCommand(out taskCmd))
+                    {
+                        taskEnabled = true;
+                        string expectedExe = Application.ExecutablePath;
+                        string cleaned = (taskCmd ?? "").Trim().Trim('"');
+                        if (!string.Equals(cleaned, expectedExe, StringComparison.OrdinalIgnoreCase))
+                        {
+                            using (var id = WindowsIdentity.GetCurrent())
+                            {
+                                if (StartupTaskHelper.CreateOrUpdateTask(id.Name, expectedExe))
+                                    XiaomiMonitorController.Log.Info("Updated Start-with-Windows scheduled task path after executable move.");
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    XiaomiMonitorController.Log.Warn("Could not verify startup scheduled task path: " + ex.Message);
+                }
+            }
+
+            cachedStartupEnabled = regEnabled || taskEnabled;
         }
 
         private void OnTrayMouseClick(object sender, MouseEventArgs e)
@@ -530,14 +723,64 @@ namespace XiaomiDimming
             menu.Show(Cursor.Position);
         }
 
+        private void UpdateMenuScaleForCurrentScreen()
+        {
+            float targetFontPt, uiScale;
+            IntPtr hwnd = menu.IsHandleCreated ? menu.Handle : IntPtr.Zero;
+            DisplayDpiHelper.GetMenuMetricsForPoint(Cursor.Position, hwnd, out targetFontPt, out uiScale);
+            if (Math.Abs(targetFontPt - currentMenuFontPt) < 0.15f)
+                return;
+
+            currentMenuFontPt = targetFontPt;
+            currentMenuUiScale = uiScale;
+
+            var oldMenuFont = menuFont;
+            var oldBoldFont = boldFont;
+            menuFont = CreatePreferredUiFont(targetFontPt, FontStyle.Regular);
+            boldFont = CreatePreferredUiFont(targetFontPt, FontStyle.Regular);
+
+            int padV = (int)Math.Round(2.0f * uiScale);
+            int padR = (int)Math.Round(10.0f * uiScale);
+            int sepH = (int)Math.Round(5.0f * uiScale);
+            ApplyFontRecursive(menu, menuFont, new Padding(2, padV, padR, padV), sepH);
+            ApplyMenuTheme();
+
+            if (oldMenuFont != null) oldMenuFont.Dispose();
+            if (oldBoldFont != null) oldBoldFont.Dispose();
+        }
+
+        private static void ApplyFontRecursive(ToolStrip strip, Font font, Padding itemPad, int sepHeight)
+        {
+            strip.Font = font;
+            foreach (ToolStripItem item in strip.Items)
+            {
+                var mi = item as ToolStripMenuItem;
+                if (mi != null)
+                {
+                    mi.Font = font;
+                    mi.Padding = itemPad;
+                    if (mi.HasDropDownItems)
+                        ApplyFontRecursive(mi.DropDown, font, itemPad, sepHeight);
+                }
+                else if (item is ToolStripSeparator)
+                {
+                    item.Height = sepHeight;
+                }
+            }
+        }
+
         private void OnMenuOpening(object sender, System.ComponentModel.CancelEventArgs e)
         {
             if (isDisposing) return;
+            UpdateMenuScaleForCurrentScreen();
+            if (menu.IsHandleCreated)
+                NativeDwm.ApplyRoundedCorners(menu.Handle, ThemePalette.Resolve(settings.Theme).MenuBorder);
+
             bool stale = (DateTime.UtcNow - lastRefreshUtc).TotalSeconds > MENU_REFRESH_STALE_SEC;
-            bool busy = (Interlocked.CompareExchange(ref busyFlag, 0, 0) != 0);
+            bool busy = (Interlocked.CompareExchange(ref busyFlag, 0, 0) != 0) && !silentBusy;
             if (stale && !busy)
             {
-                TriggerRefresh(false);
+                TriggerSilentRefresh();
             }
         }
 
@@ -563,6 +806,7 @@ namespace XiaomiDimming
 
         private void OpenCustomHotkeyDialog()
         {
+            CloseMenuExplicitly();
             bool isCustom;
             var current = ResolveActiveHotkey(settings.HotkeyId, out isCustom);
             string curLabel = current.Id == "CtrlAltL" ? "Ctrl + Alt + L"
@@ -597,11 +841,11 @@ namespace XiaomiDimming
         private void ApplyMenuTheme()
         {
             var palette = ThemePalette.Resolve(settings.Theme);
-            var renderer = new ThemedMenuRenderer(palette);
-            ApplyRendererRecursive(menu, renderer, palette);
+            var renderer = new ThemedMenuRenderer(palette, currentMenuUiScale);
+            ApplyRendererRecursive(menu, renderer, palette, currentMenuUiScale);
         }
 
-        private static void ApplyRendererRecursive(ToolStrip strip, ThemedMenuRenderer renderer, ThemePalette palette)
+        private static void ApplyRendererRecursive(ToolStrip strip, ThemedMenuRenderer renderer, ThemePalette palette, float uiScale)
         {
             strip.Renderer = renderer;
             strip.BackColor = palette.MenuBg;
@@ -611,13 +855,18 @@ namespace XiaomiDimming
             {
                 dd.ShowImageMargin = false;
                 dd.ShowCheckMargin = true;
-                dd.Padding = new Padding(3);
+                int pH = (int)Math.Round(4.0f * uiScale);
+                int pTop = (int)Math.Round(6.0f * uiScale);
+                int pBot = (int)Math.Round(8.0f * uiScale);
+                dd.Padding = new Padding(pH, pTop, pH, pBot);
+                if (dd.IsHandleCreated)
+                    NativeDwm.ApplyRoundedCorners(dd.Handle, palette.MenuBorder);
             }
             foreach (ToolStripItem item in strip.Items)
             {
                 var mi = item as ToolStripMenuItem;
                 if (mi != null && mi.HasDropDownItems)
-                    ApplyRendererRecursive(mi.DropDown, renderer, palette);
+                    ApplyRendererRecursive(mi.DropDown, renderer, palette, uiScale);
             }
         }
 
@@ -627,6 +876,19 @@ namespace XiaomiDimming
             settings.Save();
             ApplyMenuTheme();
             SyncUi();
+            InvalidateMenuRecursive(menu);
+        }
+
+        private static void InvalidateMenuRecursive(ToolStrip strip)
+        {
+            strip.Invalidate(true);
+            strip.Update();
+            foreach (ToolStripItem item in strip.Items)
+            {
+                var mi = item as ToolStripMenuItem;
+                if (mi != null && mi.HasDropDownItems && mi.DropDown.Visible)
+                    InvalidateMenuRecursive(mi.DropDown);
+            }
         }
 
         private void SetToggleTarget(DimmingState target)
@@ -671,7 +933,7 @@ namespace XiaomiDimming
             return ok;
         }
 
-        private bool IsStartupEnabled()
+        private static bool IsRegistryStartupEnabled()
         {
             try
             {
@@ -685,21 +947,112 @@ namespace XiaomiDimming
             catch { return false; }
         }
 
+        private static bool QueryStartupEnabled()
+        {
+            return IsRegistryStartupEnabled() || StartupTaskHelper.TaskExists();
+        }
+
+        private static void DeleteRegistryStartupValue()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RUN_REG_PATH, true))
+                {
+                    if (key != null) key.DeleteValue(RUN_VALUE_NAME, false);
+                }
+            }
+            catch { }
+        }
+
+        private void MigrateIntelStartupIfNeeded()
+        {
+            try
+            {
+                if (!string.Equals(currentVendor, "Intel", StringComparison.OrdinalIgnoreCase)) return;
+                if (!IsProcessElevated() || !IsRegistryStartupEnabled()) return;
+
+                string userName;
+                using (var id = WindowsIdentity.GetCurrent()) { userName = id.Name; }
+
+                if (StartupTaskHelper.CreateOrUpdateTask(userName, Application.ExecutablePath))
+                {
+                    DeleteRegistryStartupValue();
+                    cachedStartupEnabled = true;
+                    XiaomiMonitorController.Log.Info("Migrated Start-with-Windows from HKCU Run to elevated scheduled task (" + StartupTaskHelper.TaskName + ").");
+                }
+            }
+            catch (Exception ex)
+            {
+                XiaomiMonitorController.Log.Warn("Could not migrate Intel startup entry: " + ex.Message);
+            }
+        }
+
         private void ToggleStartup()
         {
             try
             {
-                bool enable = !IsStartupEnabled();
-                using (var key = Registry.CurrentUser.OpenSubKey(RUN_REG_PATH, true))
+                bool enable = !QueryStartupEnabled();
+                if (enable)
                 {
-                    if (key == null) return;
-                    if (enable)
-                        key.SetValue(RUN_VALUE_NAME, "\"" + Application.ExecutablePath + "\"");
+                    bool useScheduledTask =
+                        string.Equals(currentVendor, "Intel", StringComparison.OrdinalIgnoreCase) ||
+                        StartupTaskHelper.TaskExists();
+
+                    if (useScheduledTask)
+                    {
+                        string userName;
+                        using (var id = WindowsIdentity.GetCurrent()) { userName = id.Name; }
+
+                        if (StartupTaskHelper.CreateOrUpdateTask(userName, Application.ExecutablePath))
+                        {
+                            DeleteRegistryStartupValue();
+                            XiaomiMonitorController.Log.Info("Registered elevated Start-with-Windows scheduled task (" + StartupTaskHelper.TaskName + ").");
+                        }
+                        else
+                        {
+                            XiaomiMonitorController.Log.Warn("Could not create Start-with-Windows scheduled task (elevation required).");
+                            trayIcon.ShowBalloonTip(
+                                3500,
+                                "Xiaomi G Pro 27i",
+                                "Click 'Restart as Administrator' first to enable elevated Intel auto-start.",
+                                ToolTipIcon.Warning);
+                        }
+                    }
                     else
-                        key.DeleteValue(RUN_VALUE_NAME, false);
+                    {
+                        using (var key = Registry.CurrentUser.OpenSubKey(RUN_REG_PATH, true))
+                        {
+                            if (key != null)
+                                key.SetValue(RUN_VALUE_NAME, "\"" + Application.ExecutablePath + "\"");
+                        }
+                    }
+                }
+                else
+                {
+                    DeleteRegistryStartupValue();
+                    if (StartupTaskHelper.TaskExists())
+                    {
+                        if (StartupTaskHelper.DeleteTask())
+                        {
+                            XiaomiMonitorController.Log.Info("Removed Start-with-Windows scheduled task (" + StartupTaskHelper.TaskName + ").");
+                        }
+                        else
+                        {
+                            XiaomiMonitorController.Log.Warn("Could not remove Start-with-Windows scheduled task (elevation required).");
+                            trayIcon.ShowBalloonTip(
+                                3500,
+                                "Xiaomi G Pro 27i",
+                                "Click 'Restart as Administrator' first to remove the elevated Intel auto-start task.",
+                                ToolTipIcon.Warning);
+                        }
+                    }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                XiaomiMonitorController.Log.Warn("ToggleStartup failed: " + ex.Message);
+            }
+            cachedStartupEnabled = QueryStartupEnabled();
             SyncUi();
         }
 
@@ -713,7 +1066,9 @@ namespace XiaomiDimming
                 sb.AppendLine("App Version: " + (ver != null ? ver.ToString() : "unknown"));
                 sb.AppendLine("OS: " + Environment.OSVersion + " (64-bit=" + Environment.Is64BitOperatingSystem + ")");
                 sb.AppendLine("GPU / Connector: " + (string.IsNullOrEmpty(currentVendor) ? "unknown" : (currentVendor + " / " + currentConnector)));
-                sb.AppendLine("Enforce Mode: " + settings.EnforceMode + " (Desired=" + settings.DesiredMode + ")");
+                bool activeHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
+                sb.AppendLine(string.Format("Enforce Mode: {0} (SDR={1}, HDR={2}, Active={3})",
+                    settings.EnforceMode, settings.DesiredModeSdr, settings.DesiredModeHdr, activeHdr ? "HDR" : "SDR"));
                 sb.AppendLine("Allow Unknown Firmware Override: " + settings.AllowUnknownFirmware);
 
                 FirmwareGateResult g = lastGate ?? XiaomiMonitorController.LastGateResult;
@@ -756,20 +1111,30 @@ namespace XiaomiDimming
 
         private void TriggerRefresh(bool allowEnforceOnMismatch)
         {
-            RunWorkerAsync(WorkerAction.Status, DimmingState.Unknown, allowEnforceOnMismatch);
+            RunWorkerAsync(WorkerAction.Status, DimmingState.Unknown, allowEnforceOnMismatch, false);
+        }
+
+        private void TriggerSilentRefresh()
+        {
+            RunWorkerAsync(WorkerAction.Status, DimmingState.Unknown, false, true);
         }
 
         private void TriggerToggle()
         {
-            RunWorkerAsync(WorkerAction.Toggle, settings.ToggleTarget, false);
+            RunWorkerAsync(WorkerAction.Toggle, settings.ToggleTarget, false, false);
         }
 
         private void TriggerSetMode(DimmingState mode)
         {
-            RunWorkerAsync(WorkerAction.SetMode, mode, false);
+            RunWorkerAsync(WorkerAction.SetMode, mode, false, false);
         }
 
         private void RunWorkerAsync(WorkerAction action, DimmingState targetMode, bool allowEnforceOnMismatch)
+        {
+            RunWorkerAsync(action, targetMode, allowEnforceOnMismatch, false);
+        }
+
+        private void RunWorkerAsync(WorkerAction action, DimmingState targetMode, bool allowEnforceOnMismatch, bool isSilent)
         {
             if (isDisposing) return;
 
@@ -786,8 +1151,9 @@ namespace XiaomiDimming
                 return;
             }
 
+            silentBusy = isSilent;
             workerIdleEvent.Reset();
-            SyncUi();
+            if (!isSilent) SyncUi();
 
             var t = new Thread(delegate()
             {
@@ -806,6 +1172,7 @@ namespace XiaomiDimming
                 finally
                 {
                     Interlocked.Exchange(ref busyFlag, 0);
+                    silentBusy = false;
                     workerIdleEvent.Set();
 
                     if (!isDisposing)
@@ -829,6 +1196,7 @@ namespace XiaomiDimming
             if (!string.IsNullOrEmpty(res.Connector)) currentConnector = res.Connector;
 
             bool triggerOneShotEnforce = false;
+            DimmingState enforceTargetMode = DimmingState.Unknown;
 
             if (res.Success)
             {
@@ -836,33 +1204,45 @@ namespace XiaomiDimming
                 wasMonitorMissing = false;
                 startupRetryUsed = true;
                 lastErrorShort = "";
+                intelNeedsAdmin = false;
                 lastSnapshot = res.Snapshot;
                 currentState = res.State;
                 lastRefreshUtc = DateTime.UtcNow;
+                MigrateIntelStartupIfNeeded();
+
+                bool isHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
 
                 if (action == WorkerAction.Toggle || action == WorkerAction.SetMode)
                 {
                     if (res.State != DimmingState.Unknown)
                     {
-                        settings.DesiredMode = res.State;
+                        settings.SetDesiredMode(isHdr, res.State);
                         settings.Save();
                     }
                 }
                 else if (action == WorkerAction.Status)
                 {
+                    DimmingState desiredForRange = settings.GetDesiredMode(isHdr);
                     if (settings.EnforceMode &&
                         (allowEnforceOnMismatch || monitorReappeared) &&
-                        settings.DesiredMode != DimmingState.Unknown &&
-                        res.State != settings.DesiredMode)
+                        desiredForRange != DimmingState.Unknown &&
+                        res.State != desiredForRange)
                     {
                         triggerOneShotEnforce = true;
+                        enforceTargetMode = desiredForRange;
                         XiaomiMonitorController.Log.Info(string.Format(
-                            "Enforce mode: measured {0} differs from desired {1} after event; re-applying once.",
-                            res.State, settings.DesiredMode));
+                            "Enforce mode ({0}): measured {1} differs from desired {2} after event; re-applying once.",
+                            isHdr ? "HDR" : "SDR", res.State, desiredForRange));
                     }
                 }
 
                 SyncUi();
+
+                if (action == WorkerAction.Status && !hasTrimmedAfterWarmup)
+                {
+                    hasTrimmedAfterWarmup = true;
+                    TrimWorkingSet();
+                }
 
                 if (action != WorkerAction.Status && settings.ShowNotifications)
                 {
@@ -895,6 +1275,7 @@ namespace XiaomiDimming
                 }
 
                 lastErrorShort = string.IsNullOrEmpty(res.ShortReason) ? "Operation failed" : res.ShortReason;
+                intelNeedsAdmin = string.Equals(res.ShortReason, "Run as Admin (Intel IGCL)", StringComparison.Ordinal);
                 if (res.Snapshot != null) lastSnapshot = res.Snapshot;
                 currentState = res.Snapshot != null ? res.Snapshot.State : DimmingState.Unknown;
                 SyncUi();
@@ -933,10 +1314,10 @@ namespace XiaomiDimming
             {
                 RunWorkerAsync(nextAction, nextTarget, nextEnforce);
             }
-            else if (triggerOneShotEnforce)
+            else if (triggerOneShotEnforce && enforceTargetMode != DimmingState.Unknown)
             {
                 // allowEnforceOnMismatch = false prevents any possibility of a loop
-                RunWorkerAsync(WorkerAction.SetMode, settings.DesiredMode, false);
+                RunWorkerAsync(WorkerAction.SetMode, enforceTargetMode, false);
             }
         }
 
@@ -944,7 +1325,7 @@ namespace XiaomiDimming
         {
             if (isDisposing) return;
 
-            bool busy = (Interlocked.CompareExchange(ref busyFlag, 0, 0) != 0);
+            bool busy = (Interlocked.CompareExchange(ref busyFlag, 0, 0) != 0) && !silentBusy;
             bool isCustomHotkey;
             var preset = ResolveActiveHotkey(settings.HotkeyId, out isCustomHotkey);
 
@@ -963,6 +1344,7 @@ namespace XiaomiDimming
 
             string stateText = currentState == DimmingState.Unknown ? "UNKNOWN" : currentState.ToString().ToUpperInvariant();
             string connText = string.IsNullOrEmpty(currentConnector) ? "" : (" \u00B7 " + currentConnector);
+            string vendorText = string.IsNullOrEmpty(currentVendor) ? "" : (" \u00B7 " + currentVendor);
             string targetLabel = settings.ToggleTarget == DimmingState.Medium ? "Medium" : "High";
 
             FirmwareGateResult g = lastGate ?? XiaomiMonitorController.LastGateResult;
@@ -971,21 +1353,33 @@ namespace XiaomiDimming
             if (!string.IsNullOrEmpty(lastErrorShort))
             {
                 statusItem.Text = "Error: " + lastErrorShort;
+                statusItem.Tag = "dot:error";
+            }
+            else if (busy)
+            {
+                statusItem.Text = stateText + connText + vendorText;
+                statusItem.Tag = "dot:busy";
             }
             else if (unverifiedOverride)
             {
                 statusItem.Text = "\u26A0 Unverified \u00B7 " + stateText;
+                statusItem.Tag = currentState == DimmingState.Off ? "dot:off" : "dot:on";
             }
             else
             {
-                statusItem.Text = stateText + connText;
+                statusItem.Text = stateText + connText + vendorText;
+                statusItem.Tag = (currentState == DimmingState.High || currentState == DimmingState.Medium || currentState == DimmingState.Low)
+                    ? "dot:on"
+                    : (currentState == DimmingState.Off ? "dot:off" : "dot:error");
             }
+
+            restartAdminItem.Visible = intelNeedsAdmin && !IsProcessElevated();
 
             string shortHk = preset.Id == "CtrlAltL" ? "Ctrl + Alt + L"
                            : (preset.Id == "CtrlAltD" ? "Ctrl + Alt + D" : preset.Label);
-            string hkSuffix = preset.Key == Keys.None ? ""
-                            : (hotkeyConflict ? ("   [" + shortHk + " in use]") : ("   " + shortHk));
-            toggleItem.Text = "Toggle (Off \u2194 " + targetLabel + ")" + hkSuffix;
+            toggleItem.Text = "Toggle (Off \u2194 " + targetLabel + ")";
+            toggleItem.ShortcutKeyDisplayString = preset.Key == Keys.None ? ""
+                : (hotkeyConflict ? ("[" + shortHk + " in use]") : shortHk);
 
             highItem.Checked = (currentState == DimmingState.High);
             medItem.Checked  = (currentState == DimmingState.Medium);
@@ -1009,9 +1403,12 @@ namespace XiaomiDimming
             themeToggleItem.Text = (settings.Theme == ThemeMode.Dark)
                 ? "Light Theme"
                 : "Dark Theme";
+            themeToggleItem.Tag = (settings.Theme == ThemeMode.Dark)
+                ? "theme-light"
+                : "theme-dark";
 
             notifyItem.Checked = settings.ShowNotifications;
-            startupItem.Checked = IsStartupEnabled();
+            startupItem.Checked = cachedStartupEnabled;
 
             string tip;
             if (!string.IsNullOrEmpty(lastErrorShort))
@@ -1025,10 +1422,13 @@ namespace XiaomiDimming
             }
             if (tip.Length > 63) tip = tip.Substring(0, 63);
             trayIcon.Text = tip;
+            if (menu.Visible)
+                InvalidateMenuRecursive(menu);
         }
 
         private void RequestGracefulExit()
         {
+            CloseMenuExplicitly();
             if (exitRequested) return;
             exitRequested = true;
             isDisposing = true;
@@ -1094,8 +1494,16 @@ namespace XiaomiDimming
 
         private void OnDisplaySettingsChanged(object sender, EventArgs e)
         {
-            if (!isDisposing)
-                ScheduleEnforceRefresh("DisplaySettingsChanged", 1500);
+            if (isDisposing) return;
+            if (!settings.EnforceMode)
+            {
+                // Skip background DDC/CI traffic on fullscreen/game-launch display changes when Enforce Mode is OFF.
+                // Only invalidate the cached session so the next manual click or hotkey reconnects cleanly (0 ms I2C).
+                lastRefreshUtc = DateTime.MinValue;
+                Task.Run(() => XiaomiMonitorController.InvalidateSession("DisplaySettingsChanged"));
+                return;
+            }
+            ScheduleEnforceRefresh("DisplaySettingsChanged", 1500);
         }
 
         protected override void ExitThreadCore()
@@ -1154,10 +1562,15 @@ namespace XiaomiDimming
         [STAThread]
         private static int Main(string[] args)
         {
+            bool isRestarted = false;
             if (args != null && args.Length > 0)
             {
                 string cmd = args[0].Trim().ToLowerInvariant();
-                if (cmd != "--tray" && cmd != "-tray" && cmd != "/tray" && cmd != "--minimized")
+                if (cmd == "--restarted")
+                {
+                    isRestarted = true;
+                }
+                else if (cmd != "--tray" && cmd != "-tray" && cmd != "/tray" && cmd != "--minimized")
                 {
                     AttachConsole(ATTACH_PARENT_PROCESS);
                     try
@@ -1186,16 +1599,37 @@ namespace XiaomiDimming
             bool createdNew;
             using (var singleInstance = new Mutex(true, @"Local\XiaomiGPro27iDimmingTrayApp_v3", out createdNew))
             {
+                bool ownsMutex = createdNew;
                 if (!createdNew)
                 {
-                    MessageWindow.PostMessage(HWND_BROADCAST, MessageWindow.WM_REFRESH_TRAY, IntPtr.Zero, IntPtr.Zero);
-                    return 0;
+                    bool acquiredAfterRestart = false;
+                    if (isRestarted)
+                    {
+                        try { acquiredAfterRestart = singleInstance.WaitOne(5000); }
+                        catch (AbandonedMutexException) { acquiredAfterRestart = true; }
+                    }
+                    if (!acquiredAfterRestart)
+                    {
+                        MessageWindow.PostMessage(HWND_BROADCAST, MessageWindow.WM_REFRESH_TRAY, IntPtr.Zero, IntPtr.Zero);
+                        return 0;
+                    }
+                    ownsMutex = true;
                 }
 
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new TrayApplicationContext());
-                return 0;
+                try
+                {
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    Application.Run(new TrayApplicationContext());
+                    return 0;
+                }
+                finally
+                {
+                    if (ownsMutex)
+                    {
+                        try { singleInstance.ReleaseMutex(); } catch { }
+                    }
+                }
             }
         }
     }

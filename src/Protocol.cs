@@ -102,7 +102,14 @@ namespace XiaomiDimming
 
     public class DdcProtocolException : Exception
     {
+        public readonly string ShortReasonOverride;
+
         public DdcProtocolException(string message) : base(message) { }
+
+        public DdcProtocolException(string message, string shortReasonOverride) : base(message)
+        {
+            ShortReasonOverride = shortReasonOverride;
+        }
     }
 
     public class PartialStateException : Exception
@@ -931,7 +938,9 @@ namespace XiaomiDimming
             var protoEx = ex as DdcProtocolException;
             if (protoEx != null)
                 return new OperationResult(false, DimmingState.Unknown, null, gate,
-                    OperationErrorKind.ProtocolError, "Monitor protocol error", protoEx.Message, gpuVendor, connector, stats);
+                    OperationErrorKind.ProtocolError,
+                    !string.IsNullOrEmpty(protoEx.ShortReasonOverride) ? protoEx.ShortReasonOverride : "Monitor protocol error",
+                    protoEx.Message, gpuVendor, connector, stats);
 
             return new OperationResult(false, DimmingState.Unknown, null, gate,
                 OperationErrorKind.UnknownError, "Unexpected error", ex != null ? ex.Message : "Unknown error", gpuVendor, connector, stats);

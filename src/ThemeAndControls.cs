@@ -16,30 +16,52 @@ namespace XiaomiDimming
         public Color MenuBg;
         public Color MenuBorder;
         public Color MenuHoverBg;
+        public Color MenuHoverBorder;
+        public Color MenuPressedBg;
         public Color MenuSeparator;
+        public Color IndicatorFill;
+        public Color IndicatorBorder;
+        public Color IndicatorCheckedFill;
+        public Color IndicatorGlyph;
+        public Color DangerText;
 
+        // Official Windows 11 Fluent 2 dark/light tokens: neutral hover surfaces + WinUI 3 accent reserved for active states
         public static readonly ThemePalette Dark = new ThemePalette
         {
             IsDark = true,
-            TextPrimary = Color.FromArgb(242, 245, 250),
-            TextSecondary = Color.FromArgb(156, 166, 184),
-            Accent = Color.FromArgb(245, 166, 35),
-            MenuBg = Color.FromArgb(26, 29, 37),
-            MenuBorder = Color.FromArgb(52, 59, 74),
-            MenuHoverBg = Color.FromArgb(44, 50, 65),
-            MenuSeparator = Color.FromArgb(46, 52, 66)
+            TextPrimary = Color.FromArgb(243, 245, 248),
+            TextSecondary = Color.FromArgb(148, 156, 168),
+            Accent = Color.FromArgb(76, 194, 255),
+            MenuBg = Color.FromArgb(31, 33, 38),
+            MenuBorder = Color.FromArgb(58, 63, 72),
+            MenuHoverBg = Color.FromArgb(46, 50, 58),
+            MenuHoverBorder = Color.FromArgb(68, 74, 86),
+            MenuPressedBg = Color.FromArgb(39, 43, 50),
+            MenuSeparator = Color.FromArgb(49, 53, 62),
+            IndicatorFill = Color.FromArgb(39, 42, 49),
+            IndicatorBorder = Color.FromArgb(94, 102, 116),
+            IndicatorCheckedFill = Color.FromArgb(32, 68, 92),
+            IndicatorGlyph = Color.FromArgb(248, 251, 255),
+            DangerText = Color.FromArgb(245, 118, 118)
         };
 
         public static readonly ThemePalette Light = new ThemePalette
         {
             IsDark = false,
-            TextPrimary = Color.FromArgb(22, 27, 37),
-            TextSecondary = Color.FromArgb(95, 106, 125),
-            Accent = Color.FromArgb(224, 134, 0),
-            MenuBg = Color.FromArgb(252, 253, 255),
-            MenuBorder = Color.FromArgb(212, 220, 232),
-            MenuHoverBg = Color.FromArgb(234, 240, 248),
-            MenuSeparator = Color.FromArgb(226, 232, 240)
+            TextPrimary = Color.FromArgb(26, 30, 38),
+            TextSecondary = Color.FromArgb(104, 114, 130),
+            Accent = Color.FromArgb(0, 103, 192),
+            MenuBg = Color.FromArgb(249, 250, 252),
+            MenuBorder = Color.FromArgb(210, 216, 226),
+            MenuHoverBg = Color.FromArgb(236, 240, 246),
+            MenuHoverBorder = Color.FromArgb(212, 220, 232),
+            MenuPressedBg = Color.FromArgb(226, 232, 240),
+            MenuSeparator = Color.FromArgb(226, 231, 239),
+            IndicatorFill = Color.FromArgb(242, 244, 248),
+            IndicatorBorder = Color.FromArgb(146, 158, 174),
+            IndicatorCheckedFill = Color.FromArgb(0, 103, 192),
+            IndicatorGlyph = Color.White,
+            DangerText = Color.FromArgb(196, 43, 43)
         };
 
         public static ThemePalette Resolve(ThemeMode mode)
@@ -120,32 +142,94 @@ namespace XiaomiDimming
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern bool DestroyIcon(IntPtr handle);
 
-        public static Icon CreateStatusIcon(Color primary, Color accent, bool isOn, bool isHalf)
+        public static Icon CreateStatusIcon(Color bgFill, Color ringColor, Color fgColor, bool isOn, bool isHalf)
         {
-            using (var bmp = new Bitmap(32, 32))
+            using (var bmp = new Bitmap(64, 64))
             using (var g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.Clear(Color.Transparent);
 
-                using (var bg = new SolidBrush(Color.FromArgb(245, 22, 25, 33)))
-                    g.FillEllipse(bg, 1f, 1f, 30f, 30f);
+                using (var bg = new SolidBrush(bgFill))
+                    g.FillEllipse(bg, 2f, 2f, 60f, 60f);
 
-                using (var border = new Pen(primary, 2.0f))
-                    g.DrawEllipse(border, 2.2f, 2.2f, 27.6f, 27.6f);
+                using (var border = new Pen(ringColor, 3.6f))
+                    g.DrawEllipse(border, 4.2f, 4.2f, 55.6f, 55.6f);
 
-                GdiHelpers.DrawSunburstEmblem(g, new RectangleF(4f, 4f, 24f, 24f), primary, accent, isOn, isHalf);
+                GdiHelpers.DrawSunburstEmblem(g, new RectangleF(10f, 10f, 44f, 44f), fgColor, bgFill, isOn, isHalf);
 
-                IntPtr hIcon = bmp.GetHicon();
-                try
+                return BitmapToIcon(bmp);
+            }
+        }
+
+        public static Icon CreateOffIcon()
+        {
+            using (var bmp = new Bitmap(64, 64))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.Clear(Color.Transparent);
+
+                using (var bg = new SolidBrush(Color.FromArgb(44, 48, 56)))
+                    g.FillEllipse(bg, 2f, 2f, 60f, 60f);
+
+                using (var border = new Pen(Color.FromArgb(130, 138, 150), 3.0f))
+                    g.DrawEllipse(border, 4.2f, 4.2f, 55.6f, 55.6f);
+
+                Color fg = Color.FromArgb(195, 202, 212);
+                using (var pen = new Pen(fg, 4.2f))
                 {
-                    using (Icon tmp = Icon.FromHandle(hIcon))
-                        return (Icon)tmp.Clone();
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    g.DrawEllipse(pen, 15f, 15f, 34f, 34f);
+                    g.DrawLine(pen, 20f, 20f, 44f, 44f);
                 }
-                finally
+
+                return BitmapToIcon(bmp);
+            }
+        }
+
+        public static Icon CreateErrorIcon()
+        {
+            using (var bmp = new Bitmap(64, 64))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.Clear(Color.Transparent);
+
+                using (var bg = new SolidBrush(Color.FromArgb(196, 38, 48)))
+                    g.FillEllipse(bg, 2f, 2f, 60f, 60f);
+
+                using (var border = new Pen(Color.FromArgb(242, 92, 102), 3.2f))
+                    g.DrawEllipse(border, 4.2f, 4.2f, 55.6f, 55.6f);
+
+                using (var barPen = new Pen(Color.White, 6.2f))
                 {
-                    DestroyIcon(hIcon);
+                    barPen.StartCap = LineCap.Round;
+                    barPen.EndCap = LineCap.Round;
+                    g.DrawLine(barPen, 32f, 17f, 32f, 35f);
                 }
+                using (var dotBrush = new SolidBrush(Color.White))
+                    g.FillEllipse(dotBrush, 28.4f, 42.4f, 7.2f, 7.2f);
+
+                return BitmapToIcon(bmp);
+            }
+        }
+
+        private static Icon BitmapToIcon(Bitmap bmp)
+        {
+            IntPtr hIcon = bmp.GetHicon();
+            try
+            {
+                using (Icon tmp = Icon.FromHandle(hIcon))
+                    return (Icon)tmp.Clone();
+            }
+            finally
+            {
+                DestroyIcon(hIcon);
             }
         }
     }
@@ -154,18 +238,36 @@ namespace XiaomiDimming
     {
         private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
         private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        private const int DWMWA_BORDER_COLOR = 34;
         private const int DWMWCP_ROUND = 2;
 
         [DllImport("dwmapi.dll", PreserveSig = true)]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+        public static bool IsWindows11OrGreater()
+        {
+            try { return Environment.OSVersion.Version.Build >= 22000; }
+            catch { return false; }
+        }
+
         public static void ApplyRoundedCorners(IntPtr hwnd)
+        {
+            ApplyRoundedCorners(hwnd, Color.Empty);
+        }
+
+        public static void ApplyRoundedCorners(IntPtr hwnd, Color borderColor)
         {
             if (hwnd == IntPtr.Zero) return;
             try
             {
                 int val = DWMWCP_ROUND;
                 DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref val, sizeof(int));
+                if (!borderColor.IsEmpty)
+                {
+                    // COLORREF is 0x00BBGGRR
+                    int colorRef = borderColor.R | (borderColor.G << 8) | (borderColor.B << 16);
+                    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref colorRef, sizeof(int));
+                }
             }
             catch { }
         }
@@ -182,15 +284,97 @@ namespace XiaomiDimming
         }
     }
 
+    internal static class DisplayDpiHelper
+    {
+        private const uint MONITOR_DEFAULTTONEAREST = 2u;
+        private const int MDT_EFFECTIVE_DPI = 0;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X; public int Y; }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        [DllImport("shcore.dll")]
+        private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+        /// <summary>
+        /// Computes an ideal UI font size and layout scale factor for the screen under the cursor:
+        /// keeps 1080p/1440p at crisp 9.0pt, and automatically scales cleanly on 4K / mixed-DPI monitors.
+        /// </summary>
+        public static void GetMenuMetricsForPoint(Point screenPt, IntPtr menuHwnd, out float fontPt, out float uiScale)
+        {
+            float monitorDpi = 96.0f;
+            try
+            {
+                var pt = new POINT { X = screenPt.X, Y = screenPt.Y };
+                IntPtr hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                if (hMon != IntPtr.Zero)
+                {
+                    uint dx, dy;
+                    if (GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, out dx, out dy) == 0 && dx >= 96)
+                        monitorDpi = dx;
+                }
+            }
+            catch { }
+
+            float windowDpi = 96.0f;
+            if (menuHwnd != IntPtr.Zero)
+            {
+                try
+                {
+                    uint wd = GetDpiForWindow(menuHwnd);
+                    if (wd >= 96) windowDpi = wd;
+                }
+                catch { }
+            }
+
+            float dpiRatio = monitorDpi / windowDpi;
+            float monitorScale = monitorDpi / 96.0f;
+
+            Screen scr = Screen.FromPoint(screenPt);
+            int logicalW = scr != null ? scr.Bounds.Width : 1920;
+            int physicalW = (int)Math.Round(logicalW * monitorScale);
+
+            // On 1080p/1440p: keep crisp 9.0pt. On 4K (>=3200px physical): boost readability from viewing distance.
+            float uhdBoost = 1.0f;
+            if (physicalW >= 3200)
+            {
+                uhdBoost = (monitorScale < 1.4f) ? 1.25f : 1.12f;
+            }
+
+            fontPt = 9.0f * dpiRatio * uhdBoost;
+            if (fontPt < 9.0f) fontPt = 9.0f;
+            if (fontPt > 18.0f) fontPt = 18.0f;
+            uiScale = fontPt / 9.0f;
+        }
+    }
+
     internal sealed class ThemedMenuRenderer : ToolStripProfessionalRenderer
     {
         private readonly ThemePalette palette;
+        private readonly float uiScale;
 
         public ThemedMenuRenderer(ThemePalette palette)
+            : this(palette, 1.0f)
+        {
+        }
+
+        public ThemedMenuRenderer(ThemePalette palette, float uiScale)
             : base(new ThemedColorTable(palette))
         {
             this.palette = palette;
+            this.uiScale = uiScale < 1.0f ? 1.0f : uiScale;
             RoundedEdges = false;
+        }
+
+        private float EffectiveScale(Graphics g)
+        {
+            float dpiScale = Math.Max(1.0f, g.DpiX / 96.0f);
+            return Math.Max(dpiScale, uiScale);
         }
 
         protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
@@ -201,37 +385,319 @@ namespace XiaomiDimming
 
         protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
         {
+            // On Windows 11+, DWM draws a native anti-aliased 8px rounded border via DWMWA_BORDER_COLOR
+            // so the main menu and every submenu have identical smooth corners without 90-degree clipping.
+            if (NativeDwm.IsWindows11OrGreater())
+                return;
+
             var r = new Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
             using (var p = new Pen(palette.MenuBorder, 1f))
                 e.Graphics.DrawRectangle(p, r);
         }
 
+        private static float GetVisualCenterY(int itemHeight)
+        {
+            // Matches the exact center of the hover pill drawn at y=1, height=itemHeight-3
+            return 1f + (itemHeight - 3f) / 2f;
+        }
+
         protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
         {
-            var rect = new RectangleF(4, 1, Math.Max(4, e.Item.Width - 8), Math.Max(4, e.Item.Height - 2));
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            int inset = 5;
+            int localLeft = (e.ToolStrip != null)
+                ? Math.Max(1, inset - e.Item.Bounds.Left)
+                : inset;
+            int localRight = (e.ToolStrip != null)
+                ? Math.Min(e.Item.Width - 1, (e.ToolStrip.Width - 1 - inset) - e.Item.Bounds.Left)
+                : (e.Item.Width - inset);
+
+            // Exact 1px top & bottom margin inside item bounds so hover pill is mathematically centered
+            var rect = new RectangleF(localLeft, 1f, Math.Max(4, localRight - localLeft), Math.Max(4, e.Item.Height - 3));
             if (e.Item.Selected && e.Item.Enabled)
             {
-                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                using (var path = GdiHelpers.CreateRoundedRect(rect, 5f))
-                using (var b = new SolidBrush(palette.MenuHoverBg))
-                    e.Graphics.FillPath(b, path);
+                Color bgCol = e.Item.Pressed ? palette.MenuPressedBg : palette.MenuHoverBg;
+                using (var path = GdiHelpers.CreateRoundedRect(rect, 4.5f))
+                using (var b = new SolidBrush(bgCol))
+                using (var border = new Pen(palette.MenuHoverBorder, 1f))
+                {
+                    g.FillPath(b, path);
+                    g.DrawPath(border, path);
+                }
+            }
+
+            var mi = e.Item as ToolStripMenuItem;
+            if (mi != null)
+            {
+                string kind = mi.Tag as string;
+                if (kind == "radio")
+                {
+                    DrawRadioIndicator(g, e.Item.Height, mi.Checked, mi.Enabled);
+                }
+                else if (kind == "check")
+                {
+                    DrawCheckIndicator(g, e.Item.Height, mi.Checked, mi.Enabled);
+                }
+                else if (!string.IsNullOrEmpty(kind))
+                {
+                    DrawLeadingGlyph(g, e.Item.Height, kind, mi.Selected && mi.Enabled, mi.Enabled);
+                }
+            }
+        }
+
+        private void DrawLeadingGlyph(Graphics g, int itemHeight, string kind, bool isHovered, bool isEnabled)
+        {
+            float scale = EffectiveScale(g);
+            float cx = 16f * scale;
+            float cy = GetVisualCenterY(itemHeight);
+
+            // Status header live dot: "dot:on" | "dot:off" | "dot:busy" | "dot:error"
+            if (kind.StartsWith("dot:", StringComparison.Ordinal))
+            {
+                Color dotCol = palette.TextSecondary;
+                if (kind == "dot:on") dotCol = Color.FromArgb(245, 176, 48);
+                else if (kind == "dot:busy") dotCol = palette.Accent;
+                else if (kind == "dot:error") dotCol = palette.DangerText;
+
+                float r = 3.5f * scale;
+                using (var b = new SolidBrush(dotCol))
+                    g.FillEllipse(b, cx - r, cy - r, r * 2f, r * 2f);
+                return;
+            }
+
+            Color col = !isEnabled
+                ? palette.MenuSeparator
+                : (kind == "exit" && isHovered ? palette.DangerText
+                : (isHovered ? palette.TextPrimary : palette.TextSecondary));
+
+            using (var pen = new Pen(col, 1.3f * scale))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+
+                if (kind == "toggle")
+                {
+                    // Clean two-way swap arrows
+                    float dx = 4.6f * scale;
+                    float dy = 2.6f * scale;
+                    float ah = 2.0f * scale;
+                    g.DrawLine(pen, cx - dx, cy - dy, cx + dx, cy - dy);
+                    g.DrawLines(pen, new PointF[] {
+                        new PointF(cx + dx - ah, cy - dy - ah),
+                        new PointF(cx + dx, cy - dy),
+                        new PointF(cx + dx - ah, cy - dy + ah)
+                    });
+                    g.DrawLine(pen, cx + dx, cy + dy, cx - dx, cy + dy);
+                    g.DrawLines(pen, new PointF[] {
+                        new PointF(cx - dx + ah, cy + dy - ah),
+                        new PointF(cx - dx, cy + dy),
+                        new PointF(cx - dx + ah, cy + dy + ah)
+                    });
+                }
+                else if (kind == "settings")
+                {
+                    // Minimal horizontal sliders icon (clean Fluent style)
+                    float w = 5.0f * scale;
+                    float dy = 2.8f * scale;
+                    float kr = 1.6f * scale;
+                    g.DrawLine(pen, cx - w, cy - dy, cx + w, cy - dy);
+                    g.DrawLine(pen, cx - w, cy + dy, cx + w, cy + dy);
+                    using (var fill = new SolidBrush(palette.MenuBg))
+                    {
+                        g.FillEllipse(fill, cx + 1.2f * scale - kr, cy - dy - kr, kr * 2f, kr * 2f);
+                        g.DrawEllipse(pen, cx + 1.2f * scale - kr, cy - dy - kr, kr * 2f, kr * 2f);
+                        g.FillEllipse(fill, cx - 2.0f * scale - kr, cy + dy - kr, kr * 2f, kr * 2f);
+                        g.DrawEllipse(pen, cx - 2.0f * scale - kr, cy + dy - kr, kr * 2f, kr * 2f);
+                    }
+                }
+                else if (kind == "theme-light")
+                {
+                    // Minimal sun
+                    float r = 2.6f * scale;
+                    g.DrawEllipse(pen, cx - r, cy - r, r * 2f, r * 2f);
+                    float r1 = 4.2f * scale, r2 = 5.6f * scale;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        double a = i * Math.PI / 4.0;
+                        g.DrawLine(pen, cx + (float)Math.Cos(a) * r1, cy + (float)Math.Sin(a) * r1,
+                            cx + (float)Math.Cos(a) * r2, cy + (float)Math.Sin(a) * r2);
+                    }
+                }
+                else if (kind == "theme-dark")
+                {
+                    // Minimal crescent moon
+                    float r = 4.6f * scale;
+                    g.DrawArc(pen, cx - r, cy - r, r * 2f, r * 2f, 35, 250);
+                    g.DrawArc(pen, cx - r * 0.45f, cy - r * 0.85f, r * 1.55f, r * 1.55f, 80, 175);
+                }
+                else if (kind == "refresh")
+                {
+                    float r = 4.4f * scale;
+                    g.DrawArc(pen, cx - r, cy - r, r * 2f, r * 2f, -50, 290);
+                    float ax = cx + r * 0.64f, ay = cy - r * 0.77f;
+                    g.DrawLines(pen, new PointF[] {
+                        new PointF(ax - 2.6f * scale, ay + 0.3f * scale),
+                        new PointF(ax + 0.4f * scale, ay + 0.7f * scale),
+                        new PointF(ax + 0.6f * scale, ay - 2.3f * scale)
+                    });
+                }
+                else if (kind == "copy")
+                {
+                    float s = 3.8f * scale;
+                    g.DrawRectangle(pen, cx - s + 1.4f * scale, cy - s + 1.4f * scale, s * 1.65f, s * 1.85f);
+                    g.DrawLines(pen, new PointF[] {
+                        new PointF(cx - s + 1.4f * scale, cy + s - 1.2f * scale),
+                        new PointF(cx - s - 0.8f * scale, cy + s - 1.2f * scale),
+                        new PointF(cx - s - 0.8f * scale, cy - s - 0.8f * scale),
+                        new PointF(cx + s - 1.2f * scale, cy - s - 0.8f * scale),
+                        new PointF(cx + s - 1.2f * scale, cy - s + 1.4f * scale)
+                    });
+                }
+                else if (kind == "exit")
+                {
+                    // Minimal door + exit arrow
+                    float dx = 4.4f * scale, dy = 4.6f * scale;
+                    g.DrawLines(pen, new PointF[] {
+                        new PointF(cx + 0.5f * scale, cy - dy),
+                        new PointF(cx - dx, cy - dy),
+                        new PointF(cx - dx, cy + dy),
+                        new PointF(cx + 0.5f * scale, cy + dy)
+                    });
+                    g.DrawLine(pen, cx - 1.0f * scale, cy, cx + dx + 0.6f * scale, cy);
+                    g.DrawLines(pen, new PointF[] {
+                        new PointF(cx + dx - 1.8f * scale, cy - 2.2f * scale),
+                        new PointF(cx + dx + 0.6f * scale, cy),
+                        new PointF(cx + dx - 1.8f * scale, cy + 2.2f * scale)
+                    });
+                }
+                else if (kind == "shield")
+                {
+                    // Minimal admin shield outline
+                    float w = 4.4f * scale, h = 5.0f * scale;
+                    g.DrawPolygon(pen, new PointF[] {
+                        new PointF(cx, cy - h),
+                        new PointF(cx + w, cy - h * 0.45f),
+                        new PointF(cx + w * 0.78f, cy + h * 0.45f),
+                        new PointF(cx, cy + h),
+                        new PointF(cx - w * 0.78f, cy + h * 0.45f),
+                        new PointF(cx - w, cy - h * 0.45f)
+                    });
+                }
+            }
+        }
+
+        private void DrawRadioIndicator(Graphics g, int itemHeight, bool isChecked, bool isEnabled)
+        {
+            float scale = EffectiveScale(g);
+            float size = 13f * scale;
+            float cx = 16f * scale;
+            float cy = GetVisualCenterY(itemHeight);
+            float x = cx - size / 2f;
+            float y = cy - size / 2f;
+
+            Color fillCol = isChecked
+                ? (isEnabled ? palette.IndicatorCheckedFill : palette.IndicatorFill)
+                : palette.IndicatorFill;
+            Color ringCol = isChecked
+                ? (isEnabled ? palette.Accent : palette.TextSecondary)
+                : (isEnabled ? palette.IndicatorBorder : palette.MenuSeparator);
+
+            using (var fill = new SolidBrush(fillCol))
+                g.FillEllipse(fill, x, y, size, size);
+            using (var pen = new Pen(ringCol, 1.25f * scale))
+                g.DrawEllipse(pen, x, y, size, size);
+
+            if (isChecked)
+            {
+                float dot = 5.0f * scale;
+                using (var b = new SolidBrush(isEnabled ? palette.IndicatorGlyph : palette.TextSecondary))
+                    g.FillEllipse(b, cx - dot / 2f, cy - dot / 2f, dot, dot);
+            }
+        }
+
+        private void DrawCheckIndicator(Graphics g, int itemHeight, bool isChecked, bool isEnabled)
+        {
+            float scale = EffectiveScale(g);
+            float size = 13f * scale;
+            float cx = 16f * scale;
+            float cy = GetVisualCenterY(itemHeight);
+            var box = new RectangleF(cx - size / 2f, cy - size / 2f, size, size);
+
+            using (var path = GdiHelpers.CreateRoundedRect(box, 3.0f * scale))
+            {
+                Color fillCol = isChecked
+                    ? (isEnabled ? palette.IndicatorCheckedFill : palette.IndicatorFill)
+                    : palette.IndicatorFill;
+                Color borderCol = isChecked
+                    ? (isEnabled ? palette.Accent : palette.TextSecondary)
+                    : (isEnabled ? palette.IndicatorBorder : palette.MenuSeparator);
+
+                using (var b = new SolidBrush(fillCol))
+                    g.FillPath(b, path);
+                using (var pen = new Pen(borderCol, 1.25f * scale))
+                    g.DrawPath(pen, path);
+
+                if (isChecked)
+                {
+                    Color markCol = isEnabled ? palette.IndicatorGlyph : palette.TextSecondary;
+                    using (var markPen = new Pen(markCol, 1.7f * scale))
+                    {
+                        markPen.StartCap = LineCap.Round;
+                        markPen.EndCap = LineCap.Round;
+                        markPen.LineJoin = LineJoin.Round;
+                        g.DrawLines(markPen, new PointF[]
+                        {
+                            new PointF(box.X + 3.0f * scale, box.Y + 6.7f * scale),
+                            new PointF(box.X + 5.4f * scale, box.Y + 9.2f * scale),
+                            new PointF(box.X + 10.1f * scale, box.Y + 3.8f * scale)
+                        });
+                    }
+                }
             }
         }
 
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
-            e.TextColor = e.Item.Enabled ? palette.TextPrimary : palette.TextSecondary;
+            var mi = e.Item as ToolStripMenuItem;
+            bool isShortcutText = (mi != null && !string.IsNullOrEmpty(mi.ShortcutKeyDisplayString) &&
+                                   string.Equals(e.Text, mi.ShortcutKeyDisplayString, StringComparison.Ordinal));
+            string kind = mi != null ? (mi.Tag as string) : null;
+
+            // Center text strictly around GetVisualCenterY (rect y=1..Height-2) with -1px compensation for Segoe UI Variable leading
+            var centeredRect = new Rectangle(e.TextRectangle.X, 0, e.TextRectangle.Width, Math.Max(1, e.Item.Height - 2));
+
+            if (isShortcutText)
+            {
+                e.TextColor = palette.TextSecondary;
+                e.TextRectangle = centeredRect;
+                e.TextFormat = TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.HidePrefix;
+            }
+            else
+            {
+                e.TextColor = !e.Item.Enabled
+                    ? palette.TextSecondary
+                    : (kind == "exit" && e.Item.Selected ? palette.DangerText : palette.TextPrimary);
+                e.TextRectangle = centeredRect;
+                e.TextFormat = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.HidePrefix;
+            }
             base.OnRenderItemText(e);
         }
 
         protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
         {
+            var mi = e.Item as ToolStripMenuItem;
+            string kind = mi != null ? (mi.Tag as string) : null;
+            if (kind == "radio" || kind == "check")
+                return;
+
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float cx = e.ImageRectangle.X + e.ImageRectangle.Width / 2f;
             float cy = e.ImageRectangle.Y + e.ImageRectangle.Height / 2f;
-            // SmallDot indicator (6px * 0.42 radius ~= 2.52px)
-            float r = 2.52f;
+            float r = 2.6f;
             using (var b = new SolidBrush(palette.Accent))
                 g.FillEllipse(b, cx - r, cy - r, r * 2f, r * 2f);
         }
@@ -239,14 +705,34 @@ namespace XiaomiDimming
         protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
         {
             int y = e.Item.Height / 2;
+            int left = (e.ToolStrip != null) ? Math.Max(1, 5 - e.Item.Bounds.Left) : 5;
+            int right = (e.ToolStrip != null) ? Math.Min(e.Item.Width - 1, (e.ToolStrip.Width - 6) - e.Item.Bounds.Left) : (e.Item.Width - 5);
             using (var p = new Pen(palette.MenuSeparator, 1f))
-                e.Graphics.DrawLine(p, 8, y, e.Item.Width - 8, y);
+                e.Graphics.DrawLine(p, left, y, right, y);
         }
 
         protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
         {
-            e.ArrowColor = palette.TextSecondary;
-            base.OnRenderArrow(e);
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float scale = EffectiveScale(g);
+            float cx = e.ArrowRectangle.X + e.ArrowRectangle.Width / 2f;
+            float cy = GetVisualCenterY(e.Item.Height);
+            float hw = 2.3f * scale;
+            float hh = 4.2f * scale;
+            Color col = (e.Item.Selected && e.Item.Enabled) ? palette.TextPrimary : palette.TextSecondary;
+            using (var pen = new Pen(col, 1.3f * scale))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                g.DrawLines(pen, new PointF[]
+                {
+                    new PointF(cx - hw, cy - hh),
+                    new PointF(cx + hw, cy),
+                    new PointF(cx - hw, cy + hh)
+                });
+            }
         }
 
         private sealed class ThemedColorTable : ProfessionalColorTable
@@ -299,7 +785,7 @@ namespace XiaomiDimming
             KeyPreview = true;
             BackColor = palette.MenuBg;
             ForeColor = palette.TextPrimary;
-            Font = new Font("Segoe UI", 8.8f);
+            Font = new Font("Segoe UI", 9.5f);
 
             var titleLbl = new Label
             {

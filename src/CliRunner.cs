@@ -191,8 +191,8 @@ namespace XiaomiDimming
 
         private static void PrintUsage(TextWriter w)
         {
-            w.WriteLine("Xiaomi G Pro 27i Local Dimming Controller (AMD ADL + NVIDIA NVAPI)");
-            w.WriteLine("Supported GPUs: AMD and NVIDIA. Intel graphics are not supported.");
+            w.WriteLine("Xiaomi G Pro 27i Local Dimming Controller (AMD ADL + NVIDIA NVAPI + Intel IGCL)");
+            w.WriteLine("Supported GPUs: AMD (ADL), NVIDIA (NVAPI), and Intel (IGCL: 11th-gen+ Core iGPU & Arc).");
             w.WriteLine("Usage: XiaomiDimming.exe <command> [--json]");
             w.WriteLine("Commands:");
             w.WriteLine("  status   Read current hardware Local Dimming mode & SC2E registers (read-only)");

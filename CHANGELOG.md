@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.0] - 2026-12-16
+
+### Intel GPU Support, Linux Support, Updated Windows Tray UI & SDR/HDR Enforce
+- **Intel GPU support (Windows):** Added `IntelIgclSession` (`ControlLib.dll`) supporting 11th-gen+ Intel Core UHD / Iris Xe iGPUs and discrete Intel Arc GPUs, with 1-click **Restart as Administrator**, automatic elevated logon task (`XiaomiDimmingAutoStart`) when **Start with Windows** is checked, and clean `--json` output. Hardware-verified on Intel Iris Xe HDMI.
+- **Linux support (`xiaomi-dimming-linux-gui` & `xiaomi-dimming-linux`):** Added standalone Python 3 system-tray GUI (~47 KB) and CLI (~25 KB) over `/dev/i2c-*` covering **AMD, NVIDIA, and Intel** GPUs with zero `pip` packages. Hardware-verified on Fedora KDE Plasma Wayland.
+- **Updated Windows Tray UI & Low Idle RAM:** Refined Windows 11 rounded-corner Dark/Light tray menu with `Segoe UI Variable Text`, 4K & mixed-DPI scaling, same-monitor submenu placement, live stay-open theme/setting toggles, minimal vector icons, and post-idle working-set trimming (~1–2 MB idle RAM).
+- **Separate SDR & HDR Memory for Enforce Mode:** Remembers `desired_mode_sdr` and `desired_mode_hdr` independently via Windows `DisplayConfig` so toggling HDR (`Win + Alt + B`) never overwrites your SDR choice.
+- **Zero Background DDC/CI Traffic on Game Launch:** When **Enforce Chosen Mode** is off, display/resolution changes only invalidate the cached session (`0 ms` I2C traffic).
+- **Boot-Scoped CLI Handoff & Clean NVIDIA Label:** Scoped cross-process `pwm_handoff.flag` to the current Windows boot session (auto-cleared on wake/HDR/display changes) and removed the old `"NVIDIA (Experimental)"` label from the compiled binary.
+- **50 Automated Safety Tests & Multi-Platform CI:** 27 Windows SelfTests + 23 Linux unit tests, dual-build deterministic SHA-256 verification for all 3 binaries, and GitHub build provenance attestations.
+
 ## [1.2.3] - 2026-12-15
 
 ### Fix OSD-Off Blinding Brightness Bug, Glitch-Free Staged Switching & Faster Toggles

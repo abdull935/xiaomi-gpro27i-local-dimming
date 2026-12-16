@@ -1,12 +1,12 @@
 # Xiaomi G Pro 27i — Local Dimming Tray Controller
 
-A silent Windows system-tray and global-hotkey utility that toggles **Mini LED Local Dimming** (**Off · Low · Medium · High**) on the **Xiaomi Mini LED Gaming Monitor G Pro 27i** (`P27QBA-RGPGL` / EDID `XMI27B2`) and **Redmi G Pro 27 CN** (EDID `XMIB015`) directly from Windows over **DisplayPort (180Hz)** or **HDMI** — without reaching behind your monitor for the OSD joystick.
+A silent **Windows & Linux** system-tray, global-hotkey, and CLI utility that toggles **Mini LED Local Dimming** (**Off · Low · Medium · High**) on the **Xiaomi Mini LED Gaming Monitor G Pro 27i** (`P27QBA-RGPGL` / EDID `XMI27B2`) and **Redmi G Pro 27 CN** (EDID `XMIB015`) over **DisplayPort (180Hz)** or **HDMI** — across **AMD, NVIDIA, and Intel GPUs**, without reaching behind your monitor for the OSD joystick.
 
 ---
 
 ## Why This Exists
 
-Standard Windows monitor utilities (`Monitorian`, `Twinkle Tray`, `ControlMyMonitor`, `ddcutil`) cannot control Local Dimming on the Xiaomi G Pro 27i because the monitor does not expose Local Dimming through any standard VESA DDC/CI VCP code (`0x00`–`0xFF`).
+Standard monitor utilities (`Monitorian`, `Twinkle Tray`, `ControlMyMonitor`, `ddcutil`) cannot control Local Dimming on the Xiaomi G Pro 27i because the monitor does not expose Local Dimming through any standard VESA DDC/CI VCP code (`0x00`–`0xFF`).
 
 This tool uses the monitor's MediaTek/MStar `CMD 0xCC` Table #1 DDC/CI scaler register interface (`0xA8` read / `0xA7` write) to control the `SC2E` Mini LED Local Dimming hardware engine directly with request-bound reads, a multi-factor firmware gate, masked read-modify-write preservation, and transactional rollback. See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the complete protocol breakdown.
 
@@ -14,37 +14,59 @@ This tool uses the monitor's MediaTek/MStar `CMD 0xCC` Table #1 DDC/CI scaler re
 
 ## Features
 
-- **100% Silent, Compact Tray Utility (`XiaomiDimming.exe`)** — Lives quietly in your system tray with a sleek 8-row Windows 11 rounded-corner menu (settings tucked cleanly under **Settings ▸**). Never opens a window on boot, never steals focus from fullscreen games, and keeps routine toast notifications **off by default**.
+- **Lightweight, Silent System-Tray Utility (Windows & Linux)** — Lives quietly in your system tray (~1–2 MB idle RAM on Windows, 0% idle CPU) with crisp 64×64 icons, Dark/Light themes, 4K & multi-monitor DPI scaling, and settings tucked cleanly under **Settings ▸**. Never opens a window on boot, never steals focus from fullscreen games, and keeps routine notifications off by default.
+- **All Major GPUs on Windows & Linux** — Hardware-verified on **AMD**, **NVIDIA**, and **Intel** (Windows `atiadlxx.dll` / `nvapi64.dll` / `ControlLib.dll` and Linux `/dev/i2c-*` `I2C_RDWR`).
 - **Fast, Glitch-Free Switching** — Pre-warms the read-only firmware gate silently on launch/wake and uses staged, verified register ordering so switching works smoothly whether monitor OSD Local Dimming is **On or Off** (no blinding brightness bug and no dark-flash glitches).
-- **Custom Global Hotkey Recorder** — Default `Ctrl + Alt + F11`, plus presets **and** a live **Settings ▸ Global Hotkey ▸ Custom...** recorder supporting any `Ctrl/Alt/Shift + key` or `F1–F24` combo with real-time Windows conflict detection.
-- **Configurable Left-Click + Debounce** — Single left-click toggles **Off ↔ High** (or **Off ↔ Medium**), or can be switched to **Open Menu**; includes a 400 ms double-click debounce.
-- **All 4 Hardware Modes + Smart Enforce Mode** — Right-click to pick **High, Medium, Low, or Off**, or enable **Settings ▸ Enforce Chosen Mode** to automatically remember and re-apply your last chosen mode once after **PC boot**, **monitor idle standby wake**, **PC sleep/wake**, **Windows unlock (`Win + L`)**, or **HDR / display changes** (zero background polling).
-- **Built-In CLI Commands** — Supports `probe`, `status`, `toggle`, `high`, `medium`, `low`, `off`, and `--json` from PowerShell for scripts, Stream Deck, and AutoHotkey.
-- **Diagnostics & Rolling Log** — Logs every operation, retry metric, and error to `%AppData%\XiaomiDimming\log.txt` (256 KB rolling + `.old`), with a 1-click **Settings ▸ Copy Diagnostics** button.
+- **Separate SDR & HDR Memory for Enforce Mode (Windows)** — Enable **Settings ▸ Enforce Chosen Mode** and the app remembers your preferred mode **independently for SDR and HDR** (zero extra checkboxes). Pressing `Win + Alt + B` automatically switches between your saved SDR and HDR modes, and leaving Enforce Mode **off** sends **zero background DDC/CI traffic** on fullscreen game launches.
+- **Custom Global Hotkey Recorder (Windows)** — Default `Ctrl + Alt + F11`, plus presets and a live **Settings ▸ Global Hotkey ▸ Custom...** recorder supporting any `Ctrl/Alt/Shift + key` or `F1–F24` combo with real-time Windows conflict detection.
+- **Zero-`pip` Linux CLI & Native Tray GUI** — Ships two standalone executable bundles: **`xiaomi-dimming-linux`** (~25 KB pure Python 3 stdlib CLI) and **`xiaomi-dimming-linux-gui`** (~47 KB native D-Bus `StatusNotifierItem` tray GUI at ~20 MB RAM / 0% idle CPU, with automatic fallback for GNOME, KDE, XFCE, Waybar, Hyprland, and X11). See [linux/README.md](linux/README.md) for Linux setup details.
 - **Zero EEPROM Wear** — Talks exclusively to volatile hardware registers (`SC2E` + `RIU 0x042C` bit 2), never touches flash/EEPROM, never locks the OSD, and preserves your Brightness setting.
 
 ---
 
 ## Quick Start
 
-1. Download **`XiaomiDimming.exe`** from the [Releases](../../releases) page — or build it yourself from source.
-2. Double-click **`XiaomiDimming.exe`**. Look for the circular icon in your Windows system tray (click `^` next to the clock if hidden):
+### Windows (`XiaomiDimming.exe`)
+1. Download **`XiaomiDimming.exe`** from the [Releases](../../releases) page.
+2. Double-click **`XiaomiDimming.exe`**. Look for the circular icon in your system tray (click `^` next to the clock if hidden):
    - **Amber sunburst** = Local Dimming **ON** (`High` / `Medium` / `Low`)
    - **Gray slashed circle** = Local Dimming **OFF**
    - **Blue sunburst** = Communicating with monitor
-   - **Red icon** = Error (hover or right-click to see the exact reason, or click **Copy Diagnostics**)
+   - **Red `!` badge** = Error (hover or right-click to see the exact reason, or click **Copy Diagnostics**)
 3. Press **`Ctrl + Alt + F11`** (or **left-click** the tray icon) to toggle **Off ↔ High**.
-4. Right-click the tray icon to choose **High / Medium / Low / Off**, or open **Settings ▸** to configure **Toggle Target**, **Global Hotkey** (presets or **Custom...**), **Left-Click Action**, **Enforce Chosen Mode**, **Dark / Light Theme**, **Start with Windows**, or **Copy Diagnostics**.
+4. Right-click the tray icon to choose **High / Medium / Low / Off**, or open **Settings ▸** to configure **Toggle Target**, **Global Hotkey**, **Left-Click Action**, **Enforce Chosen Mode**, **Light / Dark Theme**, **Start with Windows**, or **Copy Diagnostics**.
+
+> **Intel GPU users on Windows (short note):**
+> Intel's Windows graphics driver requires Administrator privileges for DDC/CI writes. Just double-click `XiaomiDimming.exe`, right-click the tray icon and click **Restart as Administrator** once, then tick **Settings ▸ Start with Windows** — after that it launches automatically on every reboot with **no UAC popups**. *(AMD, NVIDIA, and Linux users do not need Admin.)*
+
+### Linux (`xiaomi-dimming-linux-gui` & `xiaomi-dimming-linux`)
+Download either single-file bundle from [Releases](../../releases) (zero `pip` packages required):
+
+```bash
+# Silent system-tray GUI (KDE, GNOME, Ubuntu, Mint, Arch, XFCE, Waybar)
+chmod +x xiaomi-dimming-linux-gui
+./xiaomi-dimming-linux-gui &
+
+# Or pure CLI for scripts / desktop hotkeys / SteamOS
+chmod +x xiaomi-dimming-linux
+./xiaomi-dimming-linux probe
+./xiaomi-dimming-linux toggle
+```
+
+See **[linux/README.md](linux/README.md)** for `/dev/i2c-*` udev permissions and Wayland/X11 global hotkey setup.
+
+---
 
 > **Known firmware limitations:**
-> - **OSD menu text:** Because this utility writes volatile hardware registers directly (avoiding EEPROM wear), the monitor's on-screen menu text continues to show whatever power-on default was saved in the OSD while the Mini LED backlight switches in hardware. The tray icon refreshes automatically when opened (>5 s stale) and reflects the live hardware state.
-> - **Firmware resets:** Restarting your PC, waking the monitor from idle standby, switching video inputs, or toggling Windows HDR (`Win + Alt + B`) may cause the monitor firmware to revert Local Dimming back to its saved OSD default. Enable **Settings ▸ Enforce Chosen Mode** (alongside **Start with Windows**) so the app automatically re-applies your last chosen mode once after boot, monitor wake, unlock, or HDR changes.
+> - **OSD menu text:** Because this utility writes volatile hardware registers directly (avoiding EEPROM wear), the monitor's on-screen menu text continues to show whatever power-on default was saved in the OSD while the Mini LED backlight switches in hardware.
+> - **OSD-Off brightness slider:** If monitor OSD Local Dimming is **Off** and you turn Local Dimming **On** via the app, adjusting the monitor's OSD brightness slider won't visibly take effect until you toggle Local Dimming **Off** and back **On**.
+> - **Firmware resets:** Restarting your PC, waking the monitor from idle standby, switching video inputs, or toggling Windows HDR (`Win + Alt + B`) may cause the monitor firmware to revert Local Dimming back to its saved OSD default. Enable **Settings ▸ Enforce Chosen Mode** (alongside **Start with Windows**) so the app automatically re-applies your saved SDR or HDR mode once after boot, wake, unlock, or HDR transitions.
 
 ---
 
 ## Optional Command-Line Usage (PowerShell / Stream Deck / AutoHotkey)
 
-You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (append `| Out-Host` in PowerShell so it waits to print console output):
+You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (append `| Out-Host` so PowerShell waits to print console output):
 
 ```powershell
 .\XiaomiDimming.exe probe  | Out-Host        # Full read-only EDID, VCP, panel ID & firmware gate diagnostics
@@ -63,7 +85,7 @@ You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (appe
 | `0` | Success |
 | `1` | Unexpected error |
 | `2` | Invalid command or usage |
-| `3` | Monitor not found (`XMI27B2` / `XMIB015` not detected on AMD/NVIDIA outputs) |
+| `3` | Monitor not found (`XMI27B2` / `XMIB015` not detected on AMD/NVIDIA/Intel outputs) |
 | `4` | Firmware not verified (read-only mode) or blocked by `DdcCommandPolicy` |
 | `5` | DDC/CI timeout or protocol error |
 | `6` | Partial state (write failed and rollback could not confirm clean restoration) |
@@ -75,14 +97,14 @@ You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (appe
 | Component | Status | Notes |
 |---|---|---|
 | **Monitor** | **Xiaomi G Pro 27i (`XMI27B2`) & Redmi G Pro 27 CN (`XMIB015`)** | Strictly verified by 12-byte EDID header (`00 FF FF FF FF FF FF 00 61 A9 B2 27` or `15 B0`) |
-| **Firmware** | **Verified on `1.0.0.7` (`XMI27B2`) & `1.0.19` (`XMIB015`)** | Only EDID + firmware fingerprints listed in `KnownFirmware.VerifiedProfiles` allow writes. All other firmware runs in **read-only mode** (`probe` / `status` only). Advanced escape hatch: `allow_unknown_firmware=true` in `%AppData%\XiaomiDimming\config.txt` (skips VCP/EDID fingerprint only — never skips panel string or `SC2E` sanity checks). |
-| **AMD GPUs** | **Hardware-verified** | Tested on Radeon RX 9070 XT over **DisplayPort 180Hz** and **HDMI** (`atiadlxx.dll`) |
-| **NVIDIA GPUs** | **Hardware-verified** | Tested via `nvapi64.dll` (`NvAPI_I2CWrite`/`Read`) on GeForce RTX 3070 over **DisplayPort** (checksum-validated address probing + bound VCP round-trip + firmware gate). |
-| **Intel GPUs** | **Not supported** | Monitors connected directly to Intel integrated or discrete graphics outputs are **not supported**. |
-| **OS** | **Windows 10 / 11 (64-bit)** | Uses built-in .NET Framework 4.8 — zero extra runtimes required |
+| **Firmware** | **Verified on `1.0.0.7` (`XMI27B2`) & `1.0.19` (`XMIB015`)** | Only EDID + firmware fingerprints listed in `KnownFirmware.VerifiedProfiles` allow writes. All other firmware runs in **read-only mode** (`probe` / `status` only). Escape hatch: `allow_unknown_firmware=true` in config (skips VCP/EDID fingerprint only — never skips panel string or `SC2E` sanity checks). |
+| **AMD GPUs** | **Hardware-verified** | Windows (`atiadlxx.dll`, RX 9070 XT DP 180Hz & HDMI) & Linux (`amdgpu` `/dev/i2c-*`) |
+| **NVIDIA GPUs** | **Hardware-verified** | Windows (`nvapi64.dll`, RTX 3070 DP) & Linux (`nvidia`/`nouveau` `/dev/i2c-*`) |
+| **Intel GPUs** | **Hardware-verified** | Windows (`ControlLib.dll` IGCL, 11th-gen+ Core iGPU & Arc — click **Restart as Administrator** once + tick **Start with Windows**) & Linux (`i915`/`xe` `/dev/i2c-*`, no root needed) |
+| **OS** | **Windows 10 / 11 (64-bit) & Linux** | Windows uses built-in .NET Framework 4.8; Linux uses Python 3 standard library (zero `pip` packages) |
 
 > **On another firmware (`1.0.0.6`, `1.0.0.8`+) or model?**
-> Run the 100% read-only probe command in PowerShell and paste the output into a [Firmware Probe Issue](../../issues/new?template=firmware-or-nvidia-probe.yml) so we can verify compatibility and add your firmware fingerprint:
+> Run the 100% read-only `probe` command and paste the output into a [Firmware Probe Issue](../../issues/new?template=firmware-or-nvidia-probe.yml) so I can verify compatibility and add your firmware fingerprint:
 > ```powershell
 > .\XiaomiDimming.exe probe | Out-Host
 > ```
@@ -93,9 +115,9 @@ You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (appe
 
 This utility was **self-reviewed** (not externally audited); see **[SECURITY.md](SECURITY.md)** for the full threat model, non-bypassable command allowlist (`DdcCommandPolicy`), and what is never sent. Key points:
 
-- **Pure user-mode .NET 4.8 x64 binary** — zero kernel drivers (no `WinRing0.sys`), zero process memory access/injection, zero `SetWindowsHookEx` hooks, zero screen overlays, zero network traffic.
-- **Anti-DLL Hijacking** — loads `atiadlxx.dll` and `nvapi64.dll` strictly from `C:\Windows\System32` via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
-- **Transparent source** — dependency-free C# source in [`src/`](src/) with 22 automated simulated-monitor safety tests in [`tests/`](tests/).
+- **Pure user-mode .NET 4.8 x64 binary (`asInvoker`) & stdlib Python 3 Linux bundles** — zero kernel drivers (no `WinRing0.sys`), zero process memory access/injection, zero `SetWindowsHookEx` hooks, zero screen overlays, zero network traffic.
+- **Anti-DLL Hijacking** — loads `atiadlxx.dll`, `nvapi64.dll`, and `ControlLib.dll` strictly from `C:\Windows\System32` via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
+- **Transparent source & 50 automated safety tests** — dependency-free C# source in [`src/`](src/) (**27 Windows self-tests** in [`tests/`](tests/)) and Python source in [`linux/`](linux/) (**23 Linux unit tests** in [`linux/tests/`](linux/tests/)).
 
 > **Windows SmartScreen note:** Because this is a free, open-source, unsigned binary (no EV code-signing certificate), Windows Defender SmartScreen may warn on first download. You can inspect [`src/`](src/) and build locally.
 >
@@ -105,7 +127,7 @@ This utility was **self-reviewed** (not externally audited); see **[SECURITY.md]
 
 ## Building from Source
 
-### 1. Deterministic Release Build (Recommended — Matches CI SHA-256)
+### Windows — Deterministic Release Build (Matches CI SHA-256)
 Requires the [.NET SDK](https://dotnet.microsoft.com/) (build-time `Microsoft.NETFramework.ReferenceAssemblies.net48` only; zero runtime dependencies):
 
 ```powershell
@@ -116,14 +138,13 @@ dotnet build SelfTests.csproj -c Release -o dist
 .\dist\SelfTests.exe
 ```
 
-### 2. Zero-SDK Convenience Build (Built-In Windows Compiler)
-Windows 10/11 includes legacy 64-bit `csc.exe` out of the box (no SDK required):
+Or use Windows' built-in compiler with zero SDK required: `.\build.ps1` *(functionally identical, non-deterministic timestamp)*.
 
-```powershell
-.\build.ps1
+### Linux — Deterministic Single-File Bundles
+```bash
+python3 -m unittest discover -s linux/tests -v
+python3 linux/build_linux.py --check-reproducible
 ```
-
-This compiles `dist\XiaomiDimming.exe` and `dist\SelfTests.exe` with `/warn:4 /warnaserror` and runs all automated tests. *(Note: legacy `csc.exe` embeds random MVIDs/timestamps, so `build.ps1` binaries are functionally equivalent but **not** byte-identical to the deterministic `dotnet` CI release SHA-256.)*
 
 ---
 

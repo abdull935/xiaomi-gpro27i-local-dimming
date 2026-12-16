@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -31,6 +33,230 @@ namespace XiaomiDimming
         public static IntPtr LoadSystemLibrary(string dllName)
         {
             return LoadLibraryEx(dllName, IntPtr.Zero, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+    }
+
+    /// <summary>
+    /// Temporarily redirects native stdout (both Win32 STD_OUTPUT_HANDLE and C runtime fd 1 on
+    /// ucrtbase.dll / msvcrt.dll) to NUL around noisy third-party driver calls (such as early
+    /// OEM ControlLib.dll 1.0.10 debug printf output) so CLI --json stays clean and valid.
+    /// </summary>
+    internal static class NativeStdoutSuppressor
+    {
+        private const int STD_OUTPUT_HANDLE = -11;
+        private const uint GENERIC_WRITE = 0x40000000u;
+        private const uint FILE_SHARE_READ = 0x00000001u;
+        private const uint FILE_SHARE_WRITE = 0x00000002u;
+        private const uint OPEN_EXISTING = 3u;
+        private const int O_WRONLY = 1;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetStdHandle(int nStdHandle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetStdHandle(int nStdHandle, IntPtr hHandle);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFile(
+            string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+            IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+            uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int PfnDup(int fd);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int PfnDup2(int fd1, int fd2);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int PfnClose(int fd);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+        private delegate int PfnOpen(string filename, int oflag, int pmode);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int PfnFflush(IntPtr stream);
+
+        private sealed class CrtBinding
+        {
+            public PfnDup Dup;
+            public PfnDup2 Dup2;
+            public PfnClose Close;
+            public PfnOpen Open;
+            public PfnFflush Fflush;
+        }
+
+        private static readonly object SyncLock = new object();
+        private static bool s_crtsLoaded = false;
+        private static CrtBinding[] s_crts = new CrtBinding[0];
+        private static IntPtr s_persistentNullHandle = IntPtr.Zero;
+
+        /// <summary>
+        /// Loads a System32 DLL while Win32 STD_OUTPUT_HANDLE points to a process-lifetime NUL handle.
+        /// This ensures statically linked (/MT) driver DLLs such as OEM ControlLib.dll 1.0.10 bind
+        /// their private CRT stdout to NUL at DllMain time without affecting the host app's Console.Out.
+        /// </summary>
+        public static IntPtr LoadSystemLibraryWithNullStdOut(string dllName)
+        {
+            lock (SyncLock)
+            {
+                try { Console.Out.Flush(); } catch { }
+                IntPtr origStdOut = IntPtr.Zero;
+                bool redirected = false;
+                try
+                {
+                    if (s_persistentNullHandle == IntPtr.Zero || s_persistentNullHandle == INVALID_HANDLE_VALUE)
+                    {
+                        s_persistentNullHandle = CreateFile("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            IntPtr.Zero, OPEN_EXISTING, 0u, IntPtr.Zero);
+                    }
+                    if (s_persistentNullHandle != IntPtr.Zero && s_persistentNullHandle != INVALID_HANDLE_VALUE)
+                    {
+                        origStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
+                        if (SetStdHandle(STD_OUTPUT_HANDLE, s_persistentNullHandle))
+                            redirected = true;
+                    }
+                    return NativeDllLoader.LoadSystemLibrary(dllName);
+                }
+                finally
+                {
+                    if (redirected)
+                    {
+                        try { SetStdHandle(STD_OUTPUT_HANDLE, origStdOut); } catch { }
+                    }
+                }
+            }
+        }
+
+        private static CrtBinding TryLoadCrt(string dllName)
+        {
+            IntPtr h = NativeDllLoader.LoadSystemLibrary(dllName);
+            if (h == IntPtr.Zero) return null;
+            IntPtr pDup = NativeDllLoader.GetProcAddress(h, "_dup");
+            IntPtr pDup2 = NativeDllLoader.GetProcAddress(h, "_dup2");
+            IntPtr pClose = NativeDllLoader.GetProcAddress(h, "_close");
+            IntPtr pOpen = NativeDllLoader.GetProcAddress(h, "_open");
+            IntPtr pFlush = NativeDllLoader.GetProcAddress(h, "fflush");
+            if (pDup == IntPtr.Zero || pDup2 == IntPtr.Zero || pClose == IntPtr.Zero ||
+                pOpen == IntPtr.Zero || pFlush == IntPtr.Zero)
+            {
+                return null;
+            }
+            return new CrtBinding
+            {
+                Dup = (PfnDup)Marshal.GetDelegateForFunctionPointer(pDup, typeof(PfnDup)),
+                Dup2 = (PfnDup2)Marshal.GetDelegateForFunctionPointer(pDup2, typeof(PfnDup2)),
+                Close = (PfnClose)Marshal.GetDelegateForFunctionPointer(pClose, typeof(PfnClose)),
+                Open = (PfnOpen)Marshal.GetDelegateForFunctionPointer(pOpen, typeof(PfnOpen)),
+                Fflush = (PfnFflush)Marshal.GetDelegateForFunctionPointer(pFlush, typeof(PfnFflush))
+            };
+        }
+
+        private static CrtBinding[] GetCrtsLocked()
+        {
+            if (!s_crtsLoaded)
+            {
+                s_crtsLoaded = true;
+                var list = new List<CrtBinding>(2);
+                CrtBinding ucrt = TryLoadCrt("ucrtbase.dll");
+                if (ucrt != null) list.Add(ucrt);
+                CrtBinding msvcrt = TryLoadCrt("msvcrt.dll");
+                if (msvcrt != null) list.Add(msvcrt);
+                s_crts = list.ToArray();
+            }
+            return s_crts;
+        }
+
+        public static T Run<T>(Func<T> action)
+        {
+            lock (SyncLock)
+            {
+                try { Console.Out.Flush(); } catch { }
+
+                IntPtr origStdOut = IntPtr.Zero;
+                IntPtr hNull = INVALID_HANDLE_VALUE;
+                bool win32Redirected = false;
+
+                CrtBinding[] crts = GetCrtsLocked();
+                int[] savedFds = new int[crts.Length];
+                for (int i = 0; i < savedFds.Length; i++) savedFds[i] = -1;
+
+                try
+                {
+                    // 1. Redirect CRT fd 1 (ucrtbase.dll & msvcrt.dll) to NUL
+                    for (int i = 0; i < crts.Length; i++)
+                    {
+                        try
+                        {
+                            crts[i].Fflush(IntPtr.Zero);
+                            int dupFd = crts[i].Dup(1);
+                            if (dupFd >= 0)
+                            {
+                                int nullFd = crts[i].Open("NUL", O_WRONLY, 0);
+                                if (nullFd >= 0)
+                                {
+                                    if (crts[i].Dup2(nullFd, 1) == 0)
+                                        savedFds[i] = dupFd;
+                                    else
+                                        crts[i].Close(dupFd);
+                                    crts[i].Close(nullFd);
+                                }
+                                else
+                                {
+                                    crts[i].Close(dupFd);
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+
+                    // 2. Redirect Win32 STD_OUTPUT_HANDLE to NUL
+                    try
+                    {
+                        origStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
+                        hNull = CreateFile("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            IntPtr.Zero, OPEN_EXISTING, 0u, IntPtr.Zero);
+                        if (hNull != INVALID_HANDLE_VALUE && hNull != IntPtr.Zero)
+                        {
+                            if (SetStdHandle(STD_OUTPUT_HANDLE, hNull))
+                                win32Redirected = true;
+                        }
+                    }
+                    catch { }
+
+                    return action();
+                }
+                finally
+                {
+                    // Flush any buffered native output into NUL before restoring handles
+                    for (int i = crts.Length - 1; i >= 0; i--)
+                    {
+                        try { crts[i].Fflush(IntPtr.Zero); } catch { }
+                    }
+
+                    if (win32Redirected)
+                    {
+                        try { SetStdHandle(STD_OUTPUT_HANDLE, origStdOut); } catch { }
+                    }
+                    if (hNull != INVALID_HANDLE_VALUE && hNull != IntPtr.Zero)
+                    {
+                        try { CloseHandle(hNull); } catch { }
+                    }
+
+                    for (int i = crts.Length - 1; i >= 0; i--)
+                    {
+                        if (savedFds[i] >= 0)
+                        {
+                            try
+                            {
+                                crts[i].Dup2(savedFds[i], 1);
+                                crts[i].Close(savedFds[i]);
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -684,6 +910,638 @@ namespace XiaomiDimming
     }
 
     // =========================================================================
+    // Testable Intel IGCL Read-Mode Latching Helper
+    // =========================================================================
+    internal sealed class IgclReadModeSelector
+    {
+        private bool latched = false;
+        private byte latchedAddr = 0;
+        private uint latchedOffset = 0;
+
+        public bool IsLatched { get { return latched; } }
+        public byte LatchedAddress { get { return latchedAddr; } }
+        public uint LatchedOffset { get { return latchedOffset; } }
+
+        /// <summary>
+        /// Probes strictly allowlisted DDC/CI read modes (0x6F/0x00, 0x6E/0x00, 0x6E/0x51, 0x6F/0x51)
+        /// until one returns a checksum-valid DDC/CI reply frame, then permanently latches that mode
+        /// for the remainder of the session. Never latches on garbage bytes.
+        /// </summary>
+        public bool ReadWithProbe(byte[] recvBuf, Func<byte, uint, byte[], bool> rawRead)
+        {
+            if (latched)
+            {
+                DdcCommandPolicy.CheckI2cAddress(latchedAddr);
+                return rawRead(latchedAddr, latchedOffset, recvBuf);
+            }
+
+            byte[] candidateAddrs = new byte[]
+            {
+                DdcFrames.DDC_READ_ADDR,
+                DdcFrames.DDC_WRITE_ADDR,
+                DdcFrames.DDC_WRITE_ADDR,
+                DdcFrames.DDC_READ_ADDR
+            };
+            uint[] candidateOffsets = new uint[]
+            {
+                0x00u,
+                0x00u,
+                DdcFrames.DDC_HOST_SRC,
+                DdcFrames.DDC_HOST_SRC
+            };
+
+            byte[] fallbackBuf = null;
+            bool anySuccess = false;
+
+            for (int i = 0; i < candidateAddrs.Length; i++)
+            {
+                byte addr = candidateAddrs[i];
+                uint offset = candidateOffsets[i];
+                DdcCommandPolicy.CheckI2cAddress(addr);
+                byte[] attemptBuf = new byte[recvBuf.Length];
+                if (rawRead(addr, offset, attemptBuf))
+                {
+                    if (DdcFrames.IsChecksumValidDdcReply(attemptBuf))
+                    {
+                        latched = true;
+                        latchedAddr = addr;
+                        latchedOffset = offset;
+                        Array.Copy(attemptBuf, 0, recvBuf, 0, recvBuf.Length);
+                        return true;
+                    }
+                    if (!anySuccess)
+                    {
+                        anySuccess = true;
+                        fallbackBuf = attemptBuf;
+                    }
+                }
+            }
+
+            if (anySuccess && fallbackBuf != null)
+            {
+                Array.Copy(fallbackBuf, 0, recvBuf, 0, recvBuf.Length);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    // =========================================================================
+    // Intel Graphics Backend (System32\ControlLib.dll - IGCL ctlI2CAccess)
+    // Covers 11th-gen+ Intel Core UHD / Iris Xe iGPUs and discrete Intel Arc GPUs.
+    // =========================================================================
+    internal sealed class IntelIgclSession : IDdcSession
+    {
+        internal const uint CTL_RESULT_SUCCESS = 0x00000000u;
+        internal const uint CTL_RESULT_SUCCESS_STILL_OPEN_BY_ANOTHER_CALLER = 0x00000001u;
+        internal const uint CTL_RESULT_ERROR_INSUFFICIENT_PERMISSIONS_V10 = 0x40000005u;
+        internal const uint CTL_RESULT_ERROR_INSUFFICIENT_PERMISSIONS = 0x40000006u;
+        internal const uint CTL_RESULT_ERROR_UNSUPPORTED_VERSION_V10 = 0x40000008u;
+        internal const uint CTL_RESULT_ERROR_UNSUPPORTED_VERSION = 0x40000009u;
+        internal const uint CTL_RESULT_ERROR_INVALID_SIZE_V10 = 0x4000000Du;
+        internal const uint CTL_RESULT_ERROR_INVALID_SIZE = 0x4000000Fu;
+        internal const uint CTL_INIT_ARGS_LEGACY_V10_SIZE = 20u; // Pre-ApplicationUID ctl_init_args_t (e.g. ControlLib 1.0.10)
+
+        internal const int CTL_OPERATION_TYPE_READ = 1;
+        internal const int CTL_OPERATION_TYPE_WRITE = 2;
+
+        internal const int CTL_DISPLAY_OUTPUT_TYPES_INVALID = 0;
+        internal const int CTL_DISPLAY_OUTPUT_TYPES_DISPLAYPORT = 1;
+        internal const int CTL_DISPLAY_OUTPUT_TYPES_HDMI = 2;
+        internal const int CTL_DISPLAY_OUTPUT_TYPES_DVI = 3;
+        internal const int CTL_DISPLAY_OUTPUT_TYPES_MIPI = 4;
+        internal const int CTL_DISPLAY_OUTPUT_TYPES_CRT = 5;
+
+        internal const uint CTL_DISPLAY_CONFIG_FLAG_DISPLAY_ACTIVE = 1u << 0;
+        internal const uint CTL_DISPLAY_CONFIG_FLAG_DISPLAY_ATTACHED = 1u << 1;
+        internal const uint CTL_DISPLAY_CONFIG_FLAG_IS_DONGLE_CONNECTED_TO_ENCODER = 1u << 2;
+
+        internal const uint CTL_I2C_FLAG_1BYTE_INDEX = 1u << 1;
+        internal const int CTL_I2C_MAX_DATA_SIZE = 0x0080; // 128 bytes
+        private const uint EDID_I2C_READ_ADDR = 0xA0u;     // Strictly read-only EDID ROM address
+
+        private static uint MakeVersion(uint major, uint minor)
+        {
+            return (major << 16) | (minor & 0x0000FFFFu);
+        }
+
+        // Exact MSVC x64 layout: 16 bytes, align 4 (matches ctl_application_id_t)
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        internal struct ctl_application_id_t
+        {
+            public uint Data1;
+            public ushort Data2;
+            public ushort Data3;
+            public byte Data4_0;
+            public byte Data4_1;
+            public byte Data4_2;
+            public byte Data4_3;
+            public byte Data4_4;
+            public byte Data4_5;
+            public byte Data4_6;
+            public byte Data4_7;
+        }
+
+        // Exact MSVC x64 layout: 36 bytes, align 4 (matches ctl_init_args_t)
+        [StructLayout(LayoutKind.Sequential, Pack = 8)]
+        internal struct ctl_init_args_t
+        {
+            public uint Size;
+            public byte Version;
+            public uint AppVersion;
+            public uint flags;
+            public uint SupportedVersion;
+            public ctl_application_id_t ApplicationUID;
+        }
+
+        // Exact MSVC x64 layout: 16 bytes, align 8 (union of uint32_t and { void* pData; uint32_t size; })
+        [StructLayout(LayoutKind.Sequential, Pack = 8)]
+        internal struct ctl_os_display_encoder_identifier_t
+        {
+            public IntPtr pDataOrWinId;
+            public uint SizeField;
+        }
+
+        // Exact MSVC x64 layout: 3 bytes, align 1 (matches ctl_revision_datatype_t)
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        internal struct ctl_revision_datatype_t
+        {
+            public byte major_version;
+            public byte minor_version;
+            public byte revision_version;
+        }
+
+        // Exact MSVC x64 layout: 64 bytes, align 8 (matches ctl_display_timing_t)
+        [StructLayout(LayoutKind.Sequential, Pack = 8)]
+        internal struct ctl_display_timing_t
+        {
+            public uint Size;
+            public byte Version;
+            public ulong PixelClock;
+            public uint HActive;
+            public uint VActive;
+            public uint HTotal;
+            public uint VTotal;
+            public uint HBlank;
+            public uint VBlank;
+            public uint HSync;
+            public uint VSync;
+            public float RefreshRate;
+            public int SignalStandard;
+            public byte VicId;
+        }
+
+        // Exact MSVC x64 layout: 200 bytes, align 8 (matches ctl_display_properties_t)
+        [StructLayout(LayoutKind.Sequential, Pack = 8)]
+        internal struct ctl_display_properties_t
+        {
+            public uint Size;
+            public byte Version;
+            public ctl_os_display_encoder_identifier_t Os_display_encoder_handle;
+            public int Type;
+            public int AttachedDisplayMuxType;
+            public int ProtocolConverterOutput;
+            public ctl_revision_datatype_t SupportedSpec;
+            public uint SupportedOutputBPCFlags;
+            public uint ProtocolConverterType;
+            public uint DisplayConfigFlags;
+            public uint FeatureEnabledFlags;
+            public uint FeatureSupportedFlags;
+            public uint AdvancedFeatureEnabledFlags;
+            public uint AdvancedFeatureSupportedFlags;
+            public ctl_display_timing_t Display_Timing_Info;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+            public uint[] ReservedFields;
+        }
+
+        // Exact MSVC x64 layout: 168 bytes, align 8 (matches ctl_i2c_access_args_t)
+        [StructLayout(LayoutKind.Sequential, Pack = 8)]
+        internal struct ctl_i2c_access_args_t
+        {
+            public uint Size;
+            public byte Version;
+            public uint DataSize;
+            public uint Address;
+            public int OpType;
+            public uint Offset;
+            public uint Flags;
+            public ulong RAD;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = CTL_I2C_MAX_DATA_SIZE)]
+            public byte[] Data;
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint PfnCtlInit(ref ctl_init_args_t pInitDesc, out IntPtr phApiHandle);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint PfnCtlEnumerateDevices(IntPtr hApiHandle, ref uint pCount, [Out] IntPtr[] phDevices);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint PfnCtlEnumerateDevicesLegacy(ref uint pCount, [Out] IntPtr[] phDevices);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint PfnCtlEnumerateDisplayOutputs(IntPtr hDeviceAdapter, ref uint pCount, [Out] IntPtr[] phDisplayOutputs);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint PfnCtlGetDisplayProperties(IntPtr hDisplayOutput, ref ctl_display_properties_t pProperties);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint PfnCtlI2CAccess(IntPtr hDisplayOutput, ref ctl_i2c_access_args_t pI2cAccessArgs);
+
+        // Process-lifetime IGCL singleton state (never call ctlClose or FreeLibrary repeatedly)
+        private static readonly object IgclInitLock = new object();
+        private static IntPtr s_hDll = IntPtr.Zero;
+        private static IntPtr s_hApi = IntPtr.Zero;
+        private static bool s_initialized = false;
+        private static bool s_useLegacyEnumDevices = false;
+        private static PfnCtlEnumerateDevices s_fnEnumDevices;
+        private static PfnCtlEnumerateDevicesLegacy s_fnEnumDevicesLegacy;
+        private static PfnCtlEnumerateDisplayOutputs s_fnEnumDisplays;
+        private static PfnCtlGetDisplayProperties s_fnGetDisplayProps;
+        private static PfnCtlI2CAccess s_fnI2CAccess;
+
+        private IntPtr hDisplayOutput;
+        private readonly IgclReadModeSelector readModeSelector = new IgclReadModeSelector();
+
+        public string GpuVendor { get { return "Intel"; } }
+        public string Connector { get; private set; }
+        public string EdidModel { get; private set; }
+
+        internal static string FormatConnector(int outputType, int protocolConverterOutput, uint displayConfigFlags)
+        {
+            int effectiveType = ((displayConfigFlags & CTL_DISPLAY_CONFIG_FLAG_IS_DONGLE_CONNECTED_TO_ENCODER) != 0 &&
+                                 protocolConverterOutput != CTL_DISPLAY_OUTPUT_TYPES_INVALID)
+                ? protocolConverterOutput
+                : outputType;
+
+            if (effectiveType == CTL_DISPLAY_OUTPUT_TYPES_DISPLAYPORT) return "DisplayPort";
+            if (effectiveType == CTL_DISPLAY_OUTPUT_TYPES_HDMI) return "HDMI";
+            if (effectiveType == CTL_DISPLAY_OUTPUT_TYPES_DVI) return "DVI";
+            if (effectiveType == CTL_DISPLAY_OUTPUT_TYPES_MIPI) return "MIPI";
+            if (effectiveType == CTL_DISPLAY_OUTPUT_TYPES_CRT) return "CRT";
+            return "Port " + effectiveType;
+        }
+
+        private static bool IsSuccess(uint result)
+        {
+            return result == CTL_RESULT_SUCCESS || result == CTL_RESULT_SUCCESS_STILL_OPEN_BY_ANOTHER_CALLER;
+        }
+
+        private static bool EnsureInitialized(out string diagnostic)
+        {
+            diagnostic = null;
+            lock (IgclInitLock)
+            {
+                if (s_initialized) return true;
+
+                if (s_hDll == IntPtr.Zero)
+                {
+                    s_hDll = NativeStdoutSuppressor.LoadSystemLibraryWithNullStdOut("ControlLib.dll");
+                    if (s_hDll == IntPtr.Zero)
+                    {
+                        diagnostic = "Intel IGCL (System32\\ControlLib.dll) not installed.";
+                        return false;
+                    }
+                }
+
+                IntPtr pInit = NativeDllLoader.GetProcAddress(s_hDll, "ctlInit");
+                IntPtr pEnumDev = NativeDllLoader.GetProcAddress(s_hDll, "ctlEnumerateDevices");
+                IntPtr pEnumDisp = NativeDllLoader.GetProcAddress(s_hDll, "ctlEnumerateDisplayOutputs");
+                IntPtr pGetProps = NativeDllLoader.GetProcAddress(s_hDll, "ctlGetDisplayProperties");
+                IntPtr pI2c = NativeDllLoader.GetProcAddress(s_hDll, "ctlI2CAccess");
+
+                if (pInit == IntPtr.Zero || pEnumDev == IntPtr.Zero || pEnumDisp == IntPtr.Zero ||
+                    pGetProps == IntPtr.Zero || pI2c == IntPtr.Zero)
+                {
+                    diagnostic = "Intel IGCL exports incomplete in System32\\ControlLib.dll.";
+                    return false;
+                }
+
+                var fnInit = (PfnCtlInit)Marshal.GetDelegateForFunctionPointer(pInit, typeof(PfnCtlInit));
+                s_fnEnumDevices = (PfnCtlEnumerateDevices)Marshal.GetDelegateForFunctionPointer(pEnumDev, typeof(PfnCtlEnumerateDevices));
+                s_fnEnumDevicesLegacy = (PfnCtlEnumerateDevicesLegacy)Marshal.GetDelegateForFunctionPointer(pEnumDev, typeof(PfnCtlEnumerateDevicesLegacy));
+                s_fnEnumDisplays = (PfnCtlEnumerateDisplayOutputs)Marshal.GetDelegateForFunctionPointer(pEnumDisp, typeof(PfnCtlEnumerateDisplayOutputs));
+                s_fnGetDisplayProps = (PfnCtlGetDisplayProperties)Marshal.GetDelegateForFunctionPointer(pGetProps, typeof(PfnCtlGetDisplayProperties));
+                s_fnI2CAccess = (PfnCtlI2CAccess)Marshal.GetDelegateForFunctionPointer(pI2c, typeof(PfnCtlI2CAccess));
+
+                var initArgs = new ctl_init_args_t
+                {
+                    Size = (uint)Marshal.SizeOf(typeof(ctl_init_args_t)),
+                    Version = 0,
+                    AppVersion = MakeVersion(1, 0),
+                    flags = 0,
+                    SupportedVersion = 0,
+                    ApplicationUID = new ctl_application_id_t()
+                };
+
+                bool usedLegacyInit = false;
+                IntPtr hApi = IntPtr.Zero;
+                uint res = NativeStdoutSuppressor.Run(delegate()
+                {
+                    IntPtr localApi;
+                    uint r = fnInit(ref initArgs, out localApi);
+                    if (r == CTL_RESULT_ERROR_UNSUPPORTED_VERSION || r == CTL_RESULT_ERROR_UNSUPPORTED_VERSION_V10)
+                    {
+                        initArgs.AppVersion = MakeVersion(1, 1);
+                        r = fnInit(ref initArgs, out localApi);
+                    }
+                    if (r == CTL_RESULT_ERROR_INVALID_SIZE_V10 || r == CTL_RESULT_ERROR_INVALID_SIZE)
+                    {
+                        // Early 11th-gen OEM IGCL 1.0.x (e.g. ControlLib.dll 1.0.10) predates ApplicationUID (Size = 20)
+                        // and uses the original 2-argument ctlEnumerateDevices(pCount, phDevices) signature.
+                        usedLegacyInit = true;
+                        initArgs.Size = CTL_INIT_ARGS_LEGACY_V10_SIZE;
+                        initArgs.Version = 0;
+                        initArgs.AppVersion = MakeVersion(1, 0);
+                        initArgs.flags = 0;
+                        initArgs.SupportedVersion = 0;
+                        r = fnInit(ref initArgs, out localApi);
+                    }
+                    hApi = localApi;
+                    return r;
+                });
+
+                if (!IsSuccess(res) || hApi == IntPtr.Zero)
+                {
+                    diagnostic = string.Format("Intel IGCL ctlInit failed (0x{0:X8}).", res);
+                    return false;
+                }
+
+                s_hApi = hApi;
+                s_useLegacyEnumDevices = usedLegacyInit;
+                s_initialized = true;
+                return true;
+            }
+        }
+
+        private static uint EnumerateDevices(ref uint count, IntPtr[] devices)
+        {
+            uint localCount = count;
+            uint res = NativeStdoutSuppressor.Run(delegate()
+            {
+                return s_useLegacyEnumDevices
+                    ? s_fnEnumDevicesLegacy(ref localCount, devices)
+                    : s_fnEnumDevices(s_hApi, ref localCount, devices);
+            });
+            count = localCount;
+            return res;
+        }
+
+        private static uint EnumerateDisplaysSuppressed(IntPtr hDevice, ref uint count, IntPtr[] displays)
+        {
+            uint localCount = count;
+            uint res = NativeStdoutSuppressor.Run(delegate()
+            {
+                return s_fnEnumDisplays(hDevice, ref localCount, displays);
+            });
+            count = localCount;
+            return res;
+        }
+
+        private static uint GetDisplayPropertiesSuppressed(IntPtr hOut, ref ctl_display_properties_t props)
+        {
+            ctl_display_properties_t localProps = props;
+            uint res = NativeStdoutSuppressor.Run(delegate()
+            {
+                return s_fnGetDisplayProps(hOut, ref localProps);
+            });
+            props = localProps;
+            return res;
+        }
+
+        /// <summary>
+        /// Strictly read-only 128-byte EDID block 0 lookup on I2C 0xA0 (never writes to 0xA0).
+        /// Supports both single 128-byte reads and 16-byte chunked reads for DP AUX transports.
+        /// </summary>
+        private static bool TryReadEdidReadOnly(IntPtr hOutput, out byte[] edid)
+        {
+            edid = new byte[128];
+            uint structSize = (uint)Marshal.SizeOf(typeof(ctl_i2c_access_args_t));
+            uint[] flagCandidates = new uint[] { CTL_I2C_FLAG_1BYTE_INDEX, 0u };
+
+            // Attempt 1: Single 128-byte read from offset 0
+            for (int f = 0; f < flagCandidates.Length; f++)
+            {
+                var args = new ctl_i2c_access_args_t
+                {
+                    Size = structSize,
+                    Version = 0,
+                    DataSize = 128u,
+                    Address = EDID_I2C_READ_ADDR,
+                    OpType = CTL_OPERATION_TYPE_READ,
+                    Offset = 0u,
+                    Flags = flagCandidates[f],
+                    RAD = 0UL,
+                    Data = new byte[CTL_I2C_MAX_DATA_SIZE]
+                };
+
+                if (s_fnI2CAccess(hOutput, ref args) == CTL_RESULT_SUCCESS && args.Data != null)
+                {
+                    Array.Copy(args.Data, 0, edid, 0, 128);
+                    if (EdidVerifier.HasValidEdidHeader(edid))
+                        return true;
+                }
+            }
+
+            // Attempt 2: 8 x 16-byte chunked read (for DisplayPort I2C-over-AUX 16-byte burst limits)
+            for (int f = 0; f < flagCandidates.Length; f++)
+            {
+                Array.Clear(edid, 0, edid.Length);
+                bool allOk = true;
+                for (int off = 0; off < 128; off += 16)
+                {
+                    var args = new ctl_i2c_access_args_t
+                    {
+                        Size = structSize,
+                        Version = 0,
+                        DataSize = 16u,
+                        Address = EDID_I2C_READ_ADDR,
+                        OpType = CTL_OPERATION_TYPE_READ,
+                        Offset = (uint)off,
+                        Flags = flagCandidates[f],
+                        RAD = 0UL,
+                        Data = new byte[CTL_I2C_MAX_DATA_SIZE]
+                    };
+
+                    if (s_fnI2CAccess(hOutput, ref args) != CTL_RESULT_SUCCESS || args.Data == null)
+                    {
+                        allOk = false;
+                        break;
+                    }
+                    Array.Copy(args.Data, 0, edid, off, 16);
+                }
+
+                if (allOk && EdidVerifier.HasValidEdidHeader(edid))
+                    return true;
+            }
+
+            return false;
+        }
+
+        public static IntelIgclSession TryOpen(out string diagnostic)
+        {
+            if (!EnsureInitialized(out diagnostic))
+                return null;
+
+            try
+            {
+                uint devCount = 0;
+                uint devRes = EnumerateDevices(ref devCount, null);
+                if (!IsSuccess(devRes) || devCount == 0)
+                {
+                    diagnostic = string.Format("No Intel graphics adapters found via IGCL (res=0x{0:X8}, count={1}).", devRes, devCount);
+                    return null;
+                }
+
+                IntPtr[] devices = new IntPtr[devCount];
+                uint devCap = devCount;
+                devRes = EnumerateDevices(ref devCap, devices);
+                uint devLimit = devCap < (uint)devices.Length ? devCap : (uint)devices.Length;
+                if (!IsSuccess(devRes) || devLimit == 0)
+                {
+                    diagnostic = string.Format("Intel IGCL ctlEnumerateDevices failed (0x{0:X8}).", devRes);
+                    return null;
+                }
+
+                uint propsSize = (uint)Marshal.SizeOf(typeof(ctl_display_properties_t));
+                var seenEdids = new List<string>();
+
+                for (uint d = 0; d < devLimit; d++)
+                {
+                    if (devices[d] == IntPtr.Zero) continue;
+
+                    uint dispCount = 0;
+                    uint dispRes = EnumerateDisplaysSuppressed(devices[d], ref dispCount, null);
+                    if (!IsSuccess(dispRes) || dispCount == 0) continue;
+
+                    IntPtr[] displays = new IntPtr[dispCount];
+                    uint dispCap = dispCount;
+                    dispRes = EnumerateDisplaysSuppressed(devices[d], ref dispCap, displays);
+                    uint dispLimit = dispCap < (uint)displays.Length ? dispCap : (uint)displays.Length;
+                    if (!IsSuccess(dispRes) || dispLimit == 0) continue;
+
+                    for (uint o = 0; o < dispLimit; o++)
+                    {
+                        IntPtr hOut = displays[o];
+                        if (hOut == IntPtr.Zero) continue;
+
+                        var props = new ctl_display_properties_t
+                        {
+                            Size = propsSize,
+                            Version = 0,
+                            ReservedFields = new uint[16]
+                        };
+
+                        if (GetDisplayPropertiesSuppressed(hOut, ref props) != CTL_RESULT_SUCCESS)
+                            continue;
+
+                        if ((props.DisplayConfigFlags & CTL_DISPLAY_CONFIG_FLAG_DISPLAY_ATTACHED) == 0)
+                            continue;
+
+                        byte[] edid;
+                        if (TryReadEdidReadOnly(hOut, out edid))
+                        {
+                            string matched = EdidVerifier.MatchSupportedModel(edid);
+                            if (matched != null)
+                            {
+                                return new IntelIgclSession
+                                {
+                                    hDisplayOutput = hOut,
+                                    Connector = FormatConnector(props.Type, props.ProtocolConverterOutput, props.DisplayConfigFlags),
+                                    EdidModel = matched
+                                };
+                            }
+                            string pnp = EdidVerifier.FormatPnpId(edid);
+                            if (pnp != null && !seenEdids.Contains(pnp)) seenEdids.Add(pnp);
+                        }
+                    }
+                }
+
+                string seenSuffix = seenEdids.Count > 0 ? (" Active EDIDs: " + string.Join(", ", seenEdids.ToArray()) + ".") : "";
+                diagnostic = "Intel IGCL active, but Xiaomi/Redmi G Pro 27i (XMI27B2 / XMIB015) not found on Intel outputs." + seenSuffix;
+                return null;
+            }
+            catch (Exception ex)
+            {
+                diagnostic = "Intel IGCL error: " + ex.Message;
+                return null;
+            }
+        }
+
+        public bool WriteDdcPayload(byte[] payload)
+        {
+            DdcCommandPolicy.CheckI2cAddress(DdcFrames.DDC_WRITE_ADDR);
+            DdcCommandPolicy.CheckPayload(payload);
+
+            byte[] full = DdcFrames.BuildWriteFrame(payload);
+            int dataLen = full.Length - 2;
+            if (dataLen <= 0 || dataLen > CTL_I2C_MAX_DATA_SIZE)
+                return false;
+
+            var args = new ctl_i2c_access_args_t
+            {
+                Size = (uint)Marshal.SizeOf(typeof(ctl_i2c_access_args_t)),
+                Version = 0,
+                DataSize = (uint)dataLen,
+                Address = DdcFrames.DDC_WRITE_ADDR,
+                OpType = CTL_OPERATION_TYPE_WRITE,
+                Offset = full[1], // 0x51 (DDC/CI host source subaddress)
+                Flags = 0u,
+                RAD = 0UL,
+                Data = new byte[CTL_I2C_MAX_DATA_SIZE]
+            };
+            Array.Copy(full, 2, args.Data, 0, dataLen);
+
+            uint res = s_fnI2CAccess(hDisplayOutput, ref args);
+            if (res == CTL_RESULT_ERROR_INSUFFICIENT_PERMISSIONS ||
+                (s_useLegacyEnumDevices && res == CTL_RESULT_ERROR_INSUFFICIENT_PERMISSIONS_V10))
+            {
+                throw new DdcProtocolException(string.Format(
+                    "Intel IGCL ctlI2CAccess write denied (CTL_RESULT_ERROR_INSUFFICIENT_PERMISSIONS / 0x{0:X8}). " +
+                    "Intel IGCL requires Administrator privileges for DDC/CI I2C write transactions; run XiaomiDimming as Administrator.",
+                    res), "Run as Admin (Intel IGCL)");
+            }
+            return res == CTL_RESULT_SUCCESS;
+        }
+
+        public bool ReadDdcRaw(byte[] recvBuf)
+        {
+            if (recvBuf == null || recvBuf.Length == 0 || recvBuf.Length > CTL_I2C_MAX_DATA_SIZE)
+                return false;
+
+            uint structSize = (uint)Marshal.SizeOf(typeof(ctl_i2c_access_args_t));
+            return readModeSelector.ReadWithProbe(recvBuf, delegate(byte addr, uint offset, byte[] dest)
+            {
+                DdcCommandPolicy.CheckI2cAddress(addr);
+                var args = new ctl_i2c_access_args_t
+                {
+                    Size = structSize,
+                    Version = 0,
+                    DataSize = (uint)dest.Length,
+                    Address = addr,
+                    OpType = CTL_OPERATION_TYPE_READ,
+                    Offset = offset,
+                    Flags = 0u,
+                    RAD = 0UL,
+                    Data = new byte[CTL_I2C_MAX_DATA_SIZE]
+                };
+
+                uint res = s_fnI2CAccess(hDisplayOutput, ref args);
+                if (res == CTL_RESULT_SUCCESS && args.Data != null)
+                {
+                    int copyLen = dest.Length;
+                    if (args.DataSize > 0 && args.DataSize < (uint)copyLen)
+                        copyLen = (int)args.DataSize;
+                    Array.Copy(args.Data, 0, dest, 0, copyLen);
+                    return true;
+                }
+                return false;
+            });
+        }
+
+        public void Dispose()
+        {
+            // Intentionally keep ControlLib.dll loaded and initialized for process lifetime to avoid
+            // driver instability when repeatedly closing/unloading IGCL across sessions.
+        }
+    }
+
+    // =========================================================================
     // Testable Protocol & Local Dimming Engine (Used by Both App & SelfTests)
     // =========================================================================
     internal sealed class DimmingEngine
@@ -691,6 +1549,15 @@ namespace XiaomiDimming
         public const int DefaultStatusDeadlineMs = 4500;
         public const int DefaultSetDeadlineMs    = 8500;
         public const int RollbackDeadlineMs      = 2500;
+        public const long BootTimestampToleranceTicks = 15L * TimeSpan.TicksPerSecond;
+
+        [DllImport("kernel32.dll")]
+        private static extern ulong GetTickCount64();
+
+        public static long GetCurrentBootTimestampUtcTicks()
+        {
+            return DateTime.UtcNow.Ticks - (long)(GetTickCount64() * (ulong)TimeSpan.TicksPerMillisecond);
+        }
 
         public int RollbackBudgetMs = RollbackDeadlineMs;
         public int PostRollbackMeasureBudgetMs = 1500;
@@ -699,6 +1566,8 @@ namespace XiaomiDimming
         private readonly FirmwareFingerprint[] allowedFingerprints;
         private readonly bool allowUnknownFirmware;
         private readonly Action<int> sleep;
+        private readonly string pwmHandoffStatePath;
+        private readonly Func<long> bootTicksProvider;
         private FirmwareGateResult cachedGate;
         private readonly bool[] hasConfirmedPreserved = new bool[7];
         private readonly byte[] confirmedPreservedBits = new byte[7];
@@ -711,11 +1580,93 @@ namespace XiaomiDimming
             FirmwareFingerprint[] allowedFingerprints,
             bool allowUnknownFirmware,
             Action<int> sleepOverride)
+            : this(primer, allowedFingerprints, allowUnknownFirmware, sleepOverride, null, null)
+        {
+        }
+
+        public DimmingEngine(
+            IBufferPrimer primer,
+            FirmwareFingerprint[] allowedFingerprints,
+            bool allowUnknownFirmware,
+            Action<int> sleepOverride,
+            string pwmHandoffStatePath)
+            : this(primer, allowedFingerprints, allowUnknownFirmware, sleepOverride, pwmHandoffStatePath, null)
+        {
+        }
+
+        public DimmingEngine(
+            IBufferPrimer primer,
+            FirmwareFingerprint[] allowedFingerprints,
+            bool allowUnknownFirmware,
+            Action<int> sleepOverride,
+            string pwmHandoffStatePath,
+            Func<long> bootTicksProvider)
         {
             this.primer = primer ?? new AdaptiveProbeOrPrimeBufferPrimer();
             this.allowedFingerprints = allowedFingerprints ?? new FirmwareFingerprint[0];
             this.allowUnknownFirmware = allowUnknownFirmware;
             this.sleep = sleepOverride ?? new Action<int>(Thread.Sleep);
+            this.pwmHandoffStatePath = pwmHandoffStatePath;
+            this.bootTicksProvider = bootTicksProvider ?? new Func<long>(GetCurrentBootTimestampUtcTicks);
+            this.enteredLdFromPwmMode = LoadPwmHandoffState();
+        }
+
+        private bool LoadPwmHandoffState()
+        {
+            if (string.IsNullOrEmpty(pwmHandoffStatePath))
+                return enteredLdFromPwmMode;
+            try
+            {
+                if (!File.Exists(pwmHandoffStatePath))
+                {
+                    enteredLdFromPwmMode = false;
+                    return false;
+                }
+                string text = (File.ReadAllText(pwmHandoffStatePath) ?? "").Trim();
+                long storedBootTicks;
+                if (!long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out storedBootTicks))
+                {
+                    try { File.Delete(pwmHandoffStatePath); } catch { }
+                    enteredLdFromPwmMode = false;
+                    return false;
+                }
+                long diff = bootTicksProvider() - storedBootTicks;
+                if (diff < 0) diff = -diff;
+                if (diff > BootTimestampToleranceTicks)
+                {
+                    try { File.Delete(pwmHandoffStatePath); } catch { }
+                    enteredLdFromPwmMode = false;
+                    return false;
+                }
+                enteredLdFromPwmMode = true;
+                return true;
+            }
+            catch
+            {
+                return enteredLdFromPwmMode;
+            }
+        }
+
+        private void SavePwmHandoffState(bool entered)
+        {
+            enteredLdFromPwmMode = entered;
+            if (string.IsNullOrEmpty(pwmHandoffStatePath))
+                return;
+            try
+            {
+                if (entered)
+                {
+                    string dir = Path.GetDirectoryName(pwmHandoffStatePath);
+                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                        Directory.CreateDirectory(dir);
+                    File.WriteAllText(pwmHandoffStatePath, bootTicksProvider().ToString(CultureInfo.InvariantCulture));
+                }
+                else if (File.Exists(pwmHandoffStatePath))
+                {
+                    File.Delete(pwmHandoffStatePath);
+                }
+            }
+            catch { }
         }
 
         public FirmwareGateResult CachedGate { get { return cachedGate; } }
@@ -723,7 +1674,7 @@ namespace XiaomiDimming
         {
             cachedGate = null;
             hasConfirmed42cPreserved = false;
-            enteredLdFromPwmMode = false;
+            enteredLdFromPwmMode = LoadPwmHandoffState();
             primer.ResetSessionState();
         }
 
@@ -1339,8 +2290,25 @@ namespace XiaomiDimming
                         willEnterLdFromPwm = true;
                     }
                 }
+                else if (LoadPwmHandoffState())
+                {
+                    // Already in LD-SPI mode from an earlier OSD-Off handoff: keep SC2E_4B synced if
+                    // the user changed OSD brightness between mode switches.
+                    ushort maxBri, curBri;
+                    byte pre4b;
+                    if (TryReadVcp(s, 0x10, deadline, stats, out maxBri, out curBri) &&
+                        TryReadRegBound(s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, deadline, stats, out pre4b))
+                    {
+                        int brightnessPct = (maxBri > 0 && maxBri != 100)
+                            ? (int)(((long)curBri * 100L + (maxBri / 2)) / maxBri)
+                            : (int)curBri;
+                        byte target4b = DdcCommandPolicy.ComputeLdGlobalStrength(brightnessPct);
+                        preVals[7] = pre4b;
+                        tgtVals[7] = target4b;
+                    }
+                }
             }
-            else if (enteredLdFromPwmMode)
+            else if (LoadPwmHandoffState())
             {
                 byte raw42c;
                 if (!TryReadRegBound(s, DdcCommandPolicy.REG_BL_MODE_GPIO, deadline, stats, out raw42c))
@@ -1367,7 +2335,7 @@ namespace XiaomiDimming
                 }
                 else
                 {
-                    enteredLdFromPwmMode = false;
+                    SavePwmHandoffState(false);
                 }
             }
 
@@ -1521,8 +2489,8 @@ namespace XiaomiDimming
                 }
             }
 
-            if (willEnterLdFromPwm) enteredLdFromPwmMode = true;
-            else if (willExitLdToPwm) enteredLdFromPwmMode = false;
+            if (willEnterLdFromPwm) SavePwmHandoffState(true);
+            else if (willExitLdToPwm) SavePwmHandoffState(false);
 
             // Return strictly verified/measured values (never unverified targets)
             DimmingState verifiedState = DecodeState(
@@ -1785,11 +2753,23 @@ namespace XiaomiDimming
     }
 
     // =========================================================================
-    // Unified Xiaomi G Pro 27i SC2E Local Dimming Controller (AMD + NVIDIA)
+    // Unified Xiaomi G Pro 27i SC2E Local Dimming Controller (AMD + NVIDIA + Intel)
     // =========================================================================
     public static class XiaomiMonitorController
     {
         public static readonly DiagnosticsLog Log = DiagnosticsLog.CreateDefault();
+
+        private static string GetPwmHandoffStatePath()
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(AppSettings.ConfigPath);
+                if (!string.IsNullOrEmpty(dir))
+                    return Path.Combine(dir, "pwm_handoff.flag");
+            }
+            catch { }
+            return null;
+        }
 
         private static readonly SessionManager Manager = new SessionManager(
             OpenBestSession,
@@ -1797,13 +2777,14 @@ namespace XiaomiDimming
                 new AdaptiveProbeOrPrimeBufferPrimer(),
                 KnownFirmware.VerifiedProfiles,
                 allowUnknown,
-                null),
+                null,
+                GetPwmHandoffStatePath()),
             true,
             Log);
 
         private static IDdcSession OpenBestSession()
         {
-            string amdDiag, nvDiag;
+            string amdDiag, nvDiag, intelDiag;
 
             IDdcSession session = AmdAdlSession.TryOpen(out amdDiag);
             if (session != null) return session;
@@ -1811,9 +2792,12 @@ namespace XiaomiDimming
             session = NvidiaNvapiSession.TryOpen(out nvDiag);
             if (session != null) return session;
 
+            session = IntelIgclSession.TryOpen(out intelDiag);
+            if (session != null) return session;
+
             throw new MonitorNotFoundException(
-                "Xiaomi/Redmi G Pro 27i (XMI27B2 / XMIB015) not found. Supported: AMD (ADL) and NVIDIA (NVAPI). Intel graphics are not supported.\n"
-                + amdDiag + "\n" + nvDiag);
+                "Xiaomi/Redmi G Pro 27i (XMI27B2 / XMIB015) not found. Supported: AMD (ADL), NVIDIA (NVAPI), and Intel (IGCL).\n"
+                + amdDiag + "\n" + nvDiag + "\n" + intelDiag);
         }
 
         public static void SetAllowUnknownFirmware(bool allow)
@@ -1823,7 +2807,24 @@ namespace XiaomiDimming
 
         public static void InvalidateSession(string reason)
         {
+            if (string.Equals(reason, "PowerModes.Resume", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(reason, "DisplaySettingsChanged", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(reason, "DisplayPoweredOn", StringComparison.OrdinalIgnoreCase))
+            {
+                ClearPwmHandoffStateFile();
+            }
             Manager.Invalidate(reason);
+        }
+
+        private static void ClearPwmHandoffStateFile()
+        {
+            try
+            {
+                string path = GetPwmHandoffStatePath();
+                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                    File.Delete(path);
+            }
+            catch { }
         }
 
         public static FirmwareGateResult LastGateResult

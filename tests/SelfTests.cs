@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace XiaomiDimming
@@ -1160,9 +1161,288 @@ namespace XiaomiDimming
             Assert(fakeOsdOff.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF1, "Final Off must restore 0x042C=0xF1");
         }
 
+        // =====================================================================
+        // Test 23: Intel IGCL ABI Struct Layouts, Connector Mapping & Read-Mode Latching
+        // =====================================================================
+        private static void TestIntelIgclAbiAndReadSelector()
+        {
+            // A. Exact MSVC x64 struct sizes & field offsets matching official Intel igcl_api.h
+            Assert(Marshal.SizeOf(typeof(IntelIgclSession.ctl_application_id_t)) == 16,
+                "ctl_application_id_t size must be 16");
+            Assert(Marshal.SizeOf(typeof(IntelIgclSession.ctl_init_args_t)) == 36,
+                "ctl_init_args_t size must be 36, got " + Marshal.SizeOf(typeof(IntelIgclSession.ctl_init_args_t)));
+            Assert(Marshal.OffsetOf(typeof(IntelIgclSession.ctl_init_args_t), "ApplicationUID").ToInt32() == 20,
+                "ctl_init_args_t.ApplicationUID offset must be 20");
+
+            Assert(Marshal.SizeOf(typeof(IntelIgclSession.ctl_display_timing_t)) == 64,
+                "ctl_display_timing_t size must be 64, got " + Marshal.SizeOf(typeof(IntelIgclSession.ctl_display_timing_t)));
+            Assert(Marshal.SizeOf(typeof(IntelIgclSession.ctl_display_properties_t)) == 200,
+                "ctl_display_properties_t size must be 200, got " + Marshal.SizeOf(typeof(IntelIgclSession.ctl_display_properties_t)));
+            Assert(Marshal.OffsetOf(typeof(IntelIgclSession.ctl_display_properties_t), "Type").ToInt32() == 24,
+                "ctl_display_properties_t.Type offset must be 24");
+            Assert(Marshal.OffsetOf(typeof(IntelIgclSession.ctl_display_properties_t), "ProtocolConverterOutput").ToInt32() == 32,
+                "ctl_display_properties_t.ProtocolConverterOutput offset must be 32");
+            Assert(Marshal.OffsetOf(typeof(IntelIgclSession.ctl_display_properties_t), "DisplayConfigFlags").ToInt32() == 48,
+                "ctl_display_properties_t.DisplayConfigFlags offset must be 48");
+            Assert(Marshal.OffsetOf(typeof(IntelIgclSession.ctl_display_properties_t), "Display_Timing_Info").ToInt32() == 72,
+                "ctl_display_properties_t.Display_Timing_Info offset must be 72");
+            Assert(Marshal.OffsetOf(typeof(IntelIgclSession.ctl_display_properties_t), "ReservedFields").ToInt32() == 136,
+                "ctl_display_properties_t.ReservedFields offset must be 136");
+
+            Assert(Marshal.SizeOf(typeof(IntelIgclSession.ctl_i2c_access_args_t)) == 168,
+                "ctl_i2c_access_args_t size must be 168, got " + Marshal.SizeOf(typeof(IntelIgclSession.ctl_i2c_access_args_t)));
+            Assert(Marshal.OffsetOf(typeof(IntelIgclSession.ctl_i2c_access_args_t), "Address").ToInt32() == 12,
+                "ctl_i2c_access_args_t.Address offset must be 12");
+            Assert(Marshal.OffsetOf(typeof(IntelIgclSession.ctl_i2c_access_args_t), "OpType").ToInt32() == 16,
+                "ctl_i2c_access_args_t.OpType offset must be 16");
+            Assert(Marshal.OffsetOf(typeof(IntelIgclSession.ctl_i2c_access_args_t), "Offset").ToInt32() == 20,
+                "ctl_i2c_access_args_t.Offset offset must be 20");
+            Assert(Marshal.OffsetOf(typeof(IntelIgclSession.ctl_i2c_access_args_t), "Flags").ToInt32() == 24,
+                "ctl_i2c_access_args_t.Flags offset must be 24");
+            Assert(Marshal.OffsetOf(typeof(IntelIgclSession.ctl_i2c_access_args_t), "RAD").ToInt32() == 32,
+                "ctl_i2c_access_args_t.RAD offset must be 32");
+            Assert(Marshal.OffsetOf(typeof(IntelIgclSession.ctl_i2c_access_args_t), "Data").ToInt32() == 40,
+                "ctl_i2c_access_args_t.Data offset must be 40");
+
+            // B. Connector mapping (native DP/HDMI + DP-to-HDMI protocol converter / dongle)
+            Assert(IntelIgclSession.FormatConnector(IntelIgclSession.CTL_DISPLAY_OUTPUT_TYPES_DISPLAYPORT, 0, 0x03) == "DisplayPort",
+                "Native DP connector mismatch");
+            Assert(IntelIgclSession.FormatConnector(IntelIgclSession.CTL_DISPLAY_OUTPUT_TYPES_HDMI, 0, 0x03) == "HDMI",
+                "Native HDMI connector mismatch");
+            Assert(IntelIgclSession.FormatConnector(
+                    IntelIgclSession.CTL_DISPLAY_OUTPUT_TYPES_DISPLAYPORT,
+                    IntelIgclSession.CTL_DISPLAY_OUTPUT_TYPES_HDMI,
+                    IntelIgclSession.CTL_DISPLAY_CONFIG_FLAG_DISPLAY_ATTACHED | IntelIgclSession.CTL_DISPLAY_CONFIG_FLAG_IS_DONGLE_CONNECTED_TO_ENCODER) == "HDMI",
+                "DP-to-HDMI protocol converter should report HDMI");
+
+            // C. IgclReadModeSelector: never latches on garbage, latches on checksum-valid reply
+            var sel = new IgclReadModeSelector();
+            byte[] validVcp = new byte[] { 0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0x00, 0x64, 0x00, 0x64, 0xA4 };
+            byte[] badChk = new byte[] { 0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0x00, 0x64, 0x00, 0x64, 0x00 };
+            byte[] buf = new byte[11];
+
+            bool okGarbage = sel.ReadWithProbe(buf, delegate(byte addr, uint off, byte[] dest)
+            {
+                Array.Copy(badChk, 0, dest, 0, 11);
+                return true;
+            });
+            Assert(okGarbage && !sel.IsLatched, "IGCL selector must NEVER latch on bad-checksum garbage");
+
+            // Return valid VCP only on (0x6E, 0x51) -> must latch (0x6E, 0x51)
+            bool okLatch = sel.ReadWithProbe(buf, delegate(byte addr, uint off, byte[] dest)
+            {
+                if (addr == 0x6E && off == 0x51u)
+                {
+                    Array.Copy(validVcp, 0, dest, 0, 11);
+                    return true;
+                }
+                Array.Copy(badChk, 0, dest, 0, 11);
+                return true;
+            });
+            Assert(okLatch && sel.IsLatched && sel.LatchedAddress == 0x6E && sel.LatchedOffset == 0x51u,
+                "Expected IGCL selector to latch (0x6E, 0x51)");
+
+            // Subsequent reads must issue ONLY 1 call using latched (0x6E, 0x51)
+            int totalCalls = 0, matchedCalls = 0;
+            sel.ReadWithProbe(buf, delegate(byte addr, uint off, byte[] dest)
+            {
+                totalCalls++;
+                if (addr == 0x6E && off == 0x51u) matchedCalls++;
+                Array.Copy(validVcp, 0, dest, 0, 11);
+                return true;
+            });
+            Assert(totalCalls == 1 && matchedCalls == 1, "Latched IGCL selector must call only the latched mode");
+        }
+
+        // =====================================================================
+        // Test 24: Cross-Process CLI OSD-Off PWM Handoff Persistence & Brightness Re-Sync
+        // =====================================================================
+        private static void TestCrossProcessCliPwmHandoffPersistence()
+        {
+            string tmpFlag = Path.Combine(Path.GetTempPath(), "XiaomiPwmHandoff_" + Guid.NewGuid().ToString("N") + ".flag");
+            try
+            {
+                var fake = new FakeMonitor(2401) { VcpBrightness = 50 };
+                fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] = 0xF1;    // OSD-Off (Global-PWM, bit2=0)
+                fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] = 0xFF; // Stale 100%
+
+                // Simulated CLI Process #1: `low` enters LD-SPI at 50% (0x7A) and persists pwm_handoff.flag
+                var cli1 = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep, tmpFlag);
+                var sLow = cli1.SetMode(fake, DimmingState.Low, new Deadline(3000), new OpStats());
+                Assert(sLow.State == DimmingState.Low, "CLI #1 low failed");
+                Assert(fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF5, "CLI #1 must set 0x042C=0xF5");
+                Assert(fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] == 0x7A, "CLI #1 must sync SC2E_4B=0x7A for 50%");
+                Assert(File.Exists(tmpFlag), "CLI #1 must persist pwm_handoff.flag");
+
+                // Simulated CLI Process #2: user changed OSD brightness to 100%, runs `high` -> SC2E_4B re-syncs to 0xFF!
+                fake.VcpBrightness = 100;
+                var cli2 = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep, tmpFlag);
+                var sHigh = cli2.SetMode(fake, DimmingState.High, new Deadline(3000), new OpStats());
+                Assert(sHigh.State == DimmingState.High, "CLI #2 high failed");
+                Assert(fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] == 0xFF,
+                    string.Format("CLI #2 should re-sync SC2E_4B=0xFF for 100%, got 0x{0:X2}", fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH]));
+
+                // Simulated CLI Process #3: `off` MUST read persisted flag and restore RIU 0x042C=0xF1 (Global-PWM)!
+                var cli3 = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep, tmpFlag);
+                var sOff = cli3.SetMode(fake, DimmingState.Off, new Deadline(3000), new OpStats());
+                Assert(sOff.State == DimmingState.Off, "CLI #3 off failed");
+                Assert(fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF1,
+                    string.Format("CLI #3 off MUST restore RIU 0x042C=0xF1 (Global-PWM), got 0x{0:X2}", fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO]));
+                Assert(!File.Exists(tmpFlag), "CLI #3 off must clear pwm_handoff.flag");
+            }
+            finally
+            {
+                try { if (File.Exists(tmpFlag)) File.Delete(tmpFlag); } catch { }
+            }
+        }
+
+        // =====================================================================
+        // Test 25: Boot-Scoped pwm_handoff.flag Expiry, Drift Tolerance & Intel Admin ShortReason
+        // =====================================================================
+        private static void TestBootScopedPwmHandoffAndIntelAdminReason()
+        {
+            string tmpFlag = Path.Combine(Path.GetTempPath(), "XiaomiPwmBoot_" + Guid.NewGuid().ToString("N") + ".flag");
+            try
+            {
+                long boot1 = new DateTime(2026, 12, 16, 1, 0, 0, DateTimeKind.Utc).Ticks;
+                long boot1WithNtpDrift = boot1 + (8L * TimeSpan.TicksPerSecond); // within +/-15s tolerance
+                long boot2AfterReboot  = boot1 + (3600L * TimeSpan.TicksPerSecond); // new Windows boot session
+
+                // A. Write flag during boot1, verify +/-15s drift still matches same boot
+                var fake = new FakeMonitor(2501) { VcpBrightness = 50 };
+                fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] = 0xF1;
+                fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] = 0xFF;
+
+                var engBoot1 = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep, tmpFlag, () => boot1);
+                engBoot1.SetMode(fake, DimmingState.High, new Deadline(3000), new OpStats());
+                Assert(File.Exists(tmpFlag), "Flag must be written in boot1");
+                Assert(fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF5 && fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] == 0x7A,
+                    "Boot1 should enter LD-SPI at 0x7A");
+
+                // Simulate monitor now in OSD-On (0x042C=0xF5, SC2E_4B=0xCC) AFTER a reboot (boot2):
+                // Stale flag from boot1 MUST be ignored & deleted — must NOT overwrite SC2E_4B or clear 0x042C bit 2!
+                fake.VcpBrightness = 100;
+                fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] = 0xF5;
+                fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] = 0xCC;
+
+                var engBoot2 = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep, tmpFlag, () => boot2AfterReboot);
+                Assert(!File.Exists(tmpFlag), "Stale previous-boot pwm_handoff.flag MUST be deleted on load");
+
+                engBoot2.SetMode(fake, DimmingState.Medium, new Deadline(3000), new OpStats());
+                Assert(fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] == 0xCC,
+                    string.Format("Previous-boot flag MUST NOT overwrite SC2E_4B, got 0x{0:X2}", fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH]));
+
+                engBoot2.SetMode(fake, DimmingState.Off, new Deadline(3000), new OpStats());
+                Assert(fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF5,
+                    string.Format("Previous-boot flag MUST NOT clear RIU 0x042C bit 2 on Off, got 0x{0:X2}", fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO]));
+
+                // B. Corrupt flag file MUST also be ignored and deleted
+                File.WriteAllText(tmpFlag, "not-a-timestamp");
+                var engCorrupt = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep, tmpFlag, () => boot1);
+                Assert(!File.Exists(tmpFlag), "Corrupt pwm_handoff.flag MUST be deleted");
+                engCorrupt.SetMode(fake, DimmingState.Off, new Deadline(3000), new OpStats());
+                Assert(fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF5, "Corrupt flag must not alter 0x042C");
+
+                // C. Same boot within +/-15s NTP drift MUST still restore 0x042C=0xF1 on Off
+                File.WriteAllText(tmpFlag, boot1.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                var engDrift = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep, tmpFlag, () => boot1WithNtpDrift);
+                engDrift.SetMode(fake, DimmingState.Off, new Deadline(3000), new OpStats());
+                Assert(fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF1 && !File.Exists(tmpFlag),
+                    "Same-boot flag within +/-15s drift must restore 0x042C=0xF1 and clear flag");
+
+                // D. Intel IGCL non-Admin DdcProtocolException produces explicit ShortReason for tray UI
+                var adminRes = OperationResult.FromException(
+                    new DdcProtocolException("ctlI2CAccess denied", "Run as Admin (Intel IGCL)"),
+                    "Intel", "HDMI", null, new OpStats());
+                Assert(!adminRes.Success && adminRes.ErrorKind == OperationErrorKind.ProtocolError &&
+                       adminRes.ShortReason == "Run as Admin (Intel IGCL)",
+                    "Expected ShortReason='Run as Admin (Intel IGCL)', got '" + adminRes.ShortReason + "'");
+            }
+            finally
+            {
+                try { if (File.Exists(tmpFlag)) File.Delete(tmpFlag); } catch { }
+            }
+        }
+
+        // =====================================================================
+        // Test 26: Intel Elevated Startup Scheduled Task XML Generation & Round-Trip
+        // =====================================================================
+        private static void TestStartupTaskXmlGeneration()
+        {
+            string user = @"MY-PC\Alex & Co";
+            string exe  = @"C:\Tools\R&D\XiaomiDimming.exe";
+            string xml  = StartupTaskHelper.BuildTaskXml(user, exe);
+
+            Assert(xml.IndexOf("<LogonTrigger>", StringComparison.Ordinal) >= 0, "Missing LogonTrigger");
+            Assert(xml.IndexOf("<RunLevel>HighestAvailable</RunLevel>", StringComparison.Ordinal) >= 0, "Missing HighestAvailable RunLevel");
+            Assert(xml.IndexOf("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", StringComparison.Ordinal) >= 0, "Missing DisallowStartIfOnBatteries=false");
+            Assert(xml.IndexOf("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>", StringComparison.Ordinal) >= 0, "Missing StopIfGoingOnBatteries=false");
+            Assert(xml.IndexOf("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", StringComparison.Ordinal) >= 0, "Missing ExecutionTimeLimit=PT0S");
+            Assert(xml.IndexOf("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>", StringComparison.Ordinal) >= 0, "Missing MultipleInstancesPolicy=IgnoreNew");
+            Assert(xml.IndexOf(@"MY-PC\Alex &amp; Co", StringComparison.Ordinal) >= 0, "UserId must be XML-escaped");
+            Assert(xml.IndexOf(@"<Command>C:\Tools\R&amp;D\XiaomiDimming.exe</Command>", StringComparison.Ordinal) >= 0, "Command path must be XML-escaped");
+
+            string extracted = StartupTaskHelper.ExtractCommandFromTaskXml(xml);
+            Assert(extracted == exe, "ExtractCommandFromTaskXml round-trip mismatch: " + extracted);
+
+            // Paths with spaces must be quoted in <Command> and round-trip cleanly after trimming quotes
+            string spacedExe = @"C:\Program Files\Xiaomi & Redmi\XiaomiDimming.exe";
+            string spacedXml = StartupTaskHelper.BuildTaskXml(user, spacedExe);
+            Assert(spacedXml.IndexOf("<Command>&quot;C:\\Program Files\\Xiaomi &amp; Redmi\\XiaomiDimming.exe&quot;</Command>", StringComparison.Ordinal) >= 0,
+                "Command path with spaces must be XML-quoted");
+            string spacedExtracted = StartupTaskHelper.ExtractCommandFromTaskXml(spacedXml).Trim('"');
+            Assert(spacedExtracted == spacedExe, "Spaced path round-trip mismatch: " + spacedExtracted);
+        }
+
+        // =====================================================================
+        // Test 27: Windows HDR Detector Win32 ABI Layouts & Separate SDR/HDR Enforce Memory
+        // =====================================================================
+        private static void TestHdrDetectorAbiAndSeparateEnforceMemory()
+        {
+            // A. Exact Win32 x64 DisplayConfig struct sizes (wingdi.h)
+            Assert(Marshal.SizeOf(typeof(WindowsHdrDetector.DISPLAYCONFIG_PATH_INFO)) == 72,
+                "DISPLAYCONFIG_PATH_INFO size must be 72, got " + Marshal.SizeOf(typeof(WindowsHdrDetector.DISPLAYCONFIG_PATH_INFO)));
+            Assert(Marshal.SizeOf(typeof(WindowsHdrDetector.DISPLAYCONFIG_MODE_INFO)) == 64,
+                "DISPLAYCONFIG_MODE_INFO size must be 64, got " + Marshal.SizeOf(typeof(WindowsHdrDetector.DISPLAYCONFIG_MODE_INFO)));
+            Assert(Marshal.SizeOf(typeof(WindowsHdrDetector.DISPLAYCONFIG_TARGET_DEVICE_NAME)) == 420,
+                "DISPLAYCONFIG_TARGET_DEVICE_NAME size must be 420, got " + Marshal.SizeOf(typeof(WindowsHdrDetector.DISPLAYCONFIG_TARGET_DEVICE_NAME)));
+            Assert(Marshal.SizeOf(typeof(WindowsHdrDetector.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO)) == 32,
+                "DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO size must be 32, got " + Marshal.SizeOf(typeof(WindowsHdrDetector.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO)));
+
+            // B. Supported monitor EDID matching (XMI27B2 & XMIB015)
+            Assert(WindowsHdrDetector.IsSupportedMonitorEdid(0xA961, 0x27B2), "Must match XMI27B2 (LE)");
+            Assert(WindowsHdrDetector.IsSupportedMonitorEdid(0x61A9, 0x27B2), "Must match XMI27B2 (BE)");
+            Assert(WindowsHdrDetector.IsSupportedMonitorEdid(0xA961, 0xB015), "Must match XMIB015");
+            Assert(!WindowsHdrDetector.IsSupportedMonitorEdid(0x1E6D, 0x5B7F), "Must reject unrelated monitor");
+
+            // C. Separate SDR & HDR Enforce memory persistence + legacy desired_mode migration
+            string tmpCfg = Path.Combine(Path.GetTempPath(), "XiaomiSdrHdrCfg_" + Guid.NewGuid().ToString("N") + ".txt");
+            try
+            {
+                // Legacy v1.2 config (only desired_mode=off) migrates to SDR=Off, HDR=Unknown
+                File.WriteAllLines(tmpCfg, new string[] { "enforce=true", "desired_mode=off" });
+                var migrated = AppSettings.LoadFrom(tmpCfg);
+                Assert(migrated.EnforceMode, "EnforceMode should load true");
+                Assert(migrated.DesiredModeSdr == DimmingState.Off, "Legacy desired_mode must migrate to DesiredModeSdr=Off");
+                Assert(migrated.DesiredModeHdr == DimmingState.Unknown, "Legacy config must leave DesiredModeHdr=Unknown");
+
+                // Setting HDR mode must NOT overwrite SDR mode
+                migrated.SetDesiredMode(true, DimmingState.High);
+                migrated.SaveTo(tmpCfg);
+
+                var reloaded = AppSettings.LoadFrom(tmpCfg);
+                Assert(reloaded.GetDesiredMode(false) == DimmingState.Off, "SDR slot must stay Off");
+                Assert(reloaded.GetDesiredMode(true) == DimmingState.High, "HDR slot must persist High");
+            }
+            finally
+            {
+                try { if (File.Exists(tmpCfg)) File.Delete(tmpCfg); } catch { }
+            }
+        }
+
         private static int Main()
         {
-            Console.WriteLine("=== Xiaomi G Pro 27i SelfTests (All Phases + ISR Guard + v1.2) ===");
+            Console.WriteLine("=== Xiaomi G Pro 27i SelfTests (v1.3.0 — AMD + NVIDIA + Intel IGCL + SDR/HDR) ===");
             RunTest("1. Verified Wire Frame & Checksum Vectors (§1.1)", TestFrameVectors);
             RunTest("2. DdcCommandPolicy Allowlist & Write Mask Enforcement (§1.2/1.3)", TestCommandPolicy);
             RunTest("3. H1 Regression: Old Unbound Fails vs 100k Bound Reads = 0 Stale (§3.1)", TestH1Regression);
@@ -1185,6 +1465,11 @@ namespace XiaomiDimming
             RunTest("20. EDID Decoder (XMI27B2 / XMIB015) & Verified Model Gate", TestEdidModelsAndXmib015ReadOnly);
             RunTest("21. OSD-Off Backlight Mode Handoff (RIU 0x042C bit 2 + SC2E_4B)", TestOsdOffBacklightModeHandoff);
             RunTest("22. Glitch-Free Staged Transition Invariant (Zero Dark-Flash States)", TestGlitchFreeStagedTransitions);
+            RunTest("23. Intel IGCL ABI Struct Layouts, Connector Mapping & Read-Mode Latching", TestIntelIgclAbiAndReadSelector);
+            RunTest("24. Cross-Process CLI OSD-Off PWM Handoff Persistence & Brightness Re-Sync", TestCrossProcessCliPwmHandoffPersistence);
+            RunTest("25. Boot-Scoped pwm_handoff.flag Expiry, Drift Tolerance & Intel Admin ShortReason", TestBootScopedPwmHandoffAndIntelAdminReason);
+            RunTest("26. Intel Elevated Startup Scheduled Task XML Generation & Round-Trip", TestStartupTaskXmlGeneration);
+            RunTest("27. Windows HDR Detector Win32 ABI Layouts & Separate SDR/HDR Enforce Memory", TestHdrDetectorAbiAndSeparateEnforceMemory);
 
             Console.WriteLine("------------------------------------------------------------");
             Console.WriteLine("Result: {0} passed, {1} failed", passed, failed);
