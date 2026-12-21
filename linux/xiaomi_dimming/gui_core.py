@@ -38,9 +38,28 @@ def save_cli_settings(settings: CliSettings, path: Optional[Path] = None) -> Non
     target_str = "medium" if settings.toggle_target == DimmingState.MEDIUM else (
         "low" if settings.toggle_target == DimmingState.LOW else "high"
     )
+    desired_str = (
+        settings.desired_mode.value.lower()
+        if settings.desired_mode in (DimmingState.OFF, DimmingState.LOW, DimmingState.MEDIUM, DimmingState.HIGH)
+        else "off"
+    )
+    desired_sdr_str = (
+        settings.desired_mode_sdr.value.lower()
+        if settings.desired_mode_sdr in (DimmingState.OFF, DimmingState.LOW, DimmingState.MEDIUM, DimmingState.HIGH)
+        else desired_str
+    )
+    desired_hdr_str = (
+        settings.desired_mode_hdr.value.lower()
+        if settings.desired_mode_hdr in (DimmingState.OFF, DimmingState.LOW, DimmingState.MEDIUM, DimmingState.HIGH)
+        else desired_str
+    )
     lines = [
         f"target={target_str}",
         f"allow_unknown_firmware={'true' if settings.allow_unknown_firmware else 'false'}",
+        f"enforce_mode={'true' if settings.enforce_mode else 'false'}",
+        f"desired_mode={desired_str}",
+        f"desired_mode_sdr={desired_sdr_str}",
+        f"desired_mode_hdr={desired_hdr_str}",
     ]
     tmp = cfg_path.with_suffix(".tmp")
     tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -238,12 +257,23 @@ def format_diagnostics(
     last_result: Optional[OperationResult],
     probe_result: Optional[OperationResult],
     backend_name: str,
+    enforce_mode: bool = False,
+    desired_mode: DimmingState = DimmingState.OFF,
+    desired_mode_sdr: Optional[DimmingState] = None,
+    desired_mode_hdr: Optional[DimmingState] = None,
+    is_hdr: Optional[bool] = None,
+    hdr_source: str = "none",
 ) -> str:
+    sdr_m = desired_mode_sdr if desired_mode_sdr is not None else desired_mode
+    hdr_m = desired_mode_hdr if desired_mode_hdr is not None else desired_mode
+    active_str = "Active=HDR" if is_hdr is True else "Active=SDR"
     lines = [
         "=== Xiaomi G Pro 27i Linux Tray Diagnostics ===",
         f"App Version : {__version__}.0 (Linux GUI)",
         f"Tray Backend: {backend_name}",
         f"Desktop     : {os.environ.get('XDG_CURRENT_DESKTOP', 'unknown')} ({os.environ.get('XDG_SESSION_TYPE', 'unknown')})",
+        f"HDR State   : {active_str} (source={hdr_source})",
+        f"Enforce Mode: {enforce_mode} (SDR={sdr_m.value}, HDR={hdr_m.value})",
     ]
     res = probe_result if probe_result is not None else last_result
     if res is None:
@@ -350,6 +380,8 @@ class TrayUiState:
     busy: bool
     error_detail: str
     autostart_enabled: bool
+    enforce_mode: bool = False
+    desired_mode: DimmingState = DimmingState.OFF
 
 
 class TrayController:
@@ -383,15 +415,106 @@ class TrayController:
         self._last_click_ts = 0.0
         self._shutting_down = False
         self._busy = False
+        self._toggle_pending = False
         self._last_snapshot: Optional[DimmingSnapshot] = None
         self._last_result: Optional[OperationResult] = None
         self._last_probe: Optional[OperationResult] = None
         self._error_short = ""
         self._error_detail = ""
         self._autostart_enabled = autostart.is_enabled()
+        self._enforce_gen = 0
+        self._enforce_timer: Optional[threading.Timer] = None
+        self._is_hdr: Optional[bool] = None
+        self._hdr_source: str = "none"
+        self._on_connector_detected: Optional[Callable[[str], None]] = None
 
         self._worker = threading.Thread(target=self._worker_loop, name="xiaomi-ddc-worker", daemon=False)
         self._worker.start()
+
+    def set_connector_listener(self, cb: Optional[Callable[[str], None]]) -> None:
+        with self._lock:
+            self._on_connector_detected = cb
+
+    @property
+    def is_hdr(self) -> Optional[bool]:
+        with self._lock:
+            return self._is_hdr
+
+    def _get_desired_for_active_locked(self) -> DimmingState:
+        return self._settings.desired_mode_hdr if self._is_hdr is True else self._settings.desired_mode_sdr
+
+    def _set_desired_for_active_locked(self, mode: DimmingState) -> None:
+        if self._is_hdr is True:
+            self._settings.desired_mode_hdr = mode
+        else:
+            self._settings.desired_mode_sdr = mode
+        self._settings.desired_mode = mode
+
+    def on_hdr_state_changed(
+        self,
+        new_is_hdr: bool,
+        output_name: str = "",
+        hdr_source: str = "",
+        delay_sec: float = 2.5,
+    ) -> bool:
+        """Event-driven callback from WaylandHdrWatcher (zero polling).
+
+        - When Enforce Chosen Mode is ON: waits ~1.5s for monitor settle, then re-applies
+          desired_mode_hdr or desired_mode_sdr once (never overwrites user preferences).
+        - When Enforce Chosen Mode is OFF: zero I2C traffic, EXCEPT on HDR -> SDR exit
+          while OSD-Off pwm_handoff is active (restores RIU 0x042C bit 2 -> 0 once).
+        """
+        with self._lock:
+            if self._shutting_down:
+                return False
+            prev_hdr = self._is_hdr
+            self._is_hdr = bool(new_is_hdr)
+            if hdr_source:
+                self._hdr_source = hdr_source
+
+            # Initial startup reading: just record current HDR state without extra I2C traffic
+            if prev_hdr is None or prev_hdr == self._is_hdr:
+                return False
+
+            enforce_on = self._settings.enforce_mode
+            exiting_hdr = (prev_hdr is True and self._is_hdr is False)
+
+        # Enforce OFF: do NOT touch I2C unless exiting HDR -> SDR with OSD-Off pwm_handoff active
+        if not enforce_on:
+            if not (exiting_hdr and self._manager.is_pwm_handoff_active()):
+                return False
+            return self._schedule_debounced_op("restore_pwm_hdr_exit", output_name or "HDR->SDR", delay_sec)
+
+        return self._schedule_debounced_op("enforce_hdr", (self._is_hdr, output_name or "HDR"), delay_sec)
+
+    def _schedule_debounced_op(self, op: str, arg: object, delay_sec: float) -> bool:
+        with self._lock:
+            if self._shutting_down:
+                return False
+            self._enforce_gen += 1
+            gen = self._enforce_gen
+            if self._enforce_timer is not None:
+                try:
+                    self._enforce_timer.cancel()
+                except Exception:
+                    pass
+                self._enforce_timer = None
+
+            def _fire() -> None:
+                with self._lock:
+                    if self._shutting_down or self._enforce_gen != gen:
+                        return
+                    self._enforce_timer = None
+                self._enqueue(op, arg)
+
+            if delay_sec <= 0:
+                self._queue.put((op, arg))
+            else:
+                t = threading.Timer(delay_sec, _fire)
+                t.daemon = True
+                self._enforce_timer = t
+                t.start()
+            return True
 
     @property
     def backend_name(self) -> str:
@@ -445,6 +568,8 @@ class TrayController:
             busy=self._busy,
             error_detail=self._error_detail,
             autostart_enabled=self._autostart_enabled,
+            enforce_mode=self._settings.enforce_mode,
+            desired_mode=self._get_desired_for_active_locked(),
         )
 
     def _emit_state(self) -> None:
@@ -464,8 +589,55 @@ class TrayController:
             self._queue.put((op, arg))
             return True
 
-    def request_warm_status(self) -> bool:
-        return self._enqueue("warm_status")
+    def request_warm_status(self, allow_enforce: bool = True) -> bool:
+        return self._enqueue("warm_status", bool(allow_enforce))
+
+    def request_enforce_refresh(self, reason: str = "wake", delay_sec: float = 2.0) -> bool:
+        """Debounced wake/unlock/resume refresh: if Enforce Chosen Mode is enabled,
+        invalidates the stale I2C session, waits for the monitor MCU to wake, checks
+        current state, and re-applies desired_mode once if it drifted (e.g. reverted to OSD).
+        No-op (0 ms I2C) when enforce_mode is disabled.
+        """
+        with self._lock:
+            if self._shutting_down or not self._settings.enforce_mode:
+                return False
+            self._enforce_gen += 1
+            gen = self._enforce_gen
+            if self._enforce_timer is not None:
+                try:
+                    self._enforce_timer.cancel()
+                except Exception:
+                    pass
+                self._enforce_timer = None
+
+            def _fire() -> None:
+                with self._lock:
+                    if self._shutting_down or self._enforce_gen != gen or not self._settings.enforce_mode:
+                        return
+                    self._enforce_timer = None
+                self._enqueue("enforce_wake", reason)
+
+            if delay_sec <= 0:
+                self._queue.put(("enforce_wake", reason))
+            else:
+                t = threading.Timer(delay_sec, _fire)
+                t.daemon = True
+                self._enforce_timer = t
+                t.start()
+            return True
+
+    def set_enforce_mode(self, enabled: bool) -> bool:
+        with self._lock:
+            self._settings.enforce_mode = bool(enabled)
+            if enabled and self._last_snapshot is not None and self._last_snapshot.state != DimmingState.UNKNOWN:
+                self._set_desired_for_active_locked(self._last_snapshot.state)
+            try:
+                save_cli_settings(self._settings, self._settings_path)
+            except OSError:
+                pass
+            actual = self._settings.enforce_mode
+        self._emit_state()
+        return actual
 
     def request_status(self) -> bool:
         return self._enqueue("status")
@@ -474,15 +646,30 @@ class TrayController:
         return self._enqueue("set_mode", mode)
 
     def request_toggle(self) -> bool:
-        return self._enqueue("toggle")
+        """Queues a toggle ONLY if idle and no toggle is already pending.
+        Prevents hotkey spamming (e.g. pressing Ctrl+Shift+Z 30x) from building a runaway queue.
+        """
+        with self._lock:
+            if self._shutting_down or self._busy or self._toggle_pending:
+                return False
+            self._toggle_pending = True
+            self._queue.put(("toggle", None))
+            return True
 
     def request_toggle_debounced(self) -> bool:
         now = time.monotonic()
         with self._lock:
-            if now - self._last_click_ts < self.LEFT_CLICK_DEBOUNCE_SEC:
+            if (
+                self._shutting_down
+                or self._busy
+                or self._toggle_pending
+                or (now - self._last_click_ts < self.LEFT_CLICK_DEBOUNCE_SEC)
+            ):
                 return False
             self._last_click_ts = now
-        return self.request_toggle()
+            self._toggle_pending = True
+            self._queue.put(("toggle", None))
+            return True
 
     def request_diagnostics(self, on_done: Callable[[str], None]) -> bool:
         return self._enqueue("diagnostics", on_done)
@@ -506,6 +693,8 @@ class TrayController:
         return actual
 
     def _apply_result(self, res: OperationResult, is_probe: bool = False) -> None:
+        conn_cb = None
+        conn_name = ""
         with self._lock:
             self._last_result = res
             if is_probe:
@@ -513,6 +702,9 @@ class TrayController:
             if res.success:
                 if res.snapshot is not None:
                     self._last_snapshot = res.snapshot
+                    if res.snapshot.connector and self._on_connector_detected is not None:
+                        conn_cb = self._on_connector_detected
+                        conn_name = short_connector_name(res.snapshot.connector)
                 self._error_short = ""
                 self._error_detail = ""
             else:
@@ -520,6 +712,11 @@ class TrayController:
                     self._last_snapshot = res.snapshot
                 self._error_short = res.short_reason or res.error_kind.value
                 self._error_detail = res.message or self._error_short
+        if conn_cb is not None and conn_name:
+            try:
+                conn_cb(conn_name)
+            except Exception:
+                pass
 
     def _worker_loop(self) -> None:
         while True:
@@ -535,23 +732,99 @@ class TrayController:
                     toggle_target = self._settings.toggle_target
                 self._emit_state()
 
-                if op == "warm_status":
+                if op in ("warm_status", "enforce_wake", "enforce_hdr"):
+                    if op in ("enforce_wake", "enforce_hdr"):
+                        try:
+                            self._manager.invalidate(str(arg or "wake"))
+                        except Exception:
+                            pass
                     res = self._manager.warm_status()
                     self._apply_result(res)
+                    allow_enforce = True if op in ("enforce_wake", "enforce_hdr") else bool(arg)
+                    if allow_enforce and res.success:
+                        pwm_active = self._manager.is_pwm_handoff_active()
+                        with self._lock:
+                            active_hdr = (self._is_hdr is True)
+                            desired = self._get_desired_for_active_locked()
+                            enforce_on = self._settings.enforce_mode
+                            needs_mode_fix = (
+                                res.snapshot is not None
+                                and res.snapshot.state != desired
+                            )
+                            # In OSD-Off pwm_handoff, switching SDR <-> HDR requires syncing SC2E_4B
+                            # (0xFF in HDR, LUT(VCP 0x10) in SDR) even if LD state already matches!
+                            needs_backlight_sync = (
+                                op in ("enforce_hdr", "enforce_wake")
+                                and desired != DimmingState.OFF
+                                and pwm_active
+                            )
+                            # On HDR -> SDR when desired is OFF (and monitor reset SC2E to OFF),
+                            # RIU 0x042C bit 2 can still be 1 (LD-SPI @ 0xFF = blinding 100%!) —
+                            # restore bit 2 -> 0 (Global-PWM at OSD brightness) cleanly!
+                            needs_pwm_restore = (
+                                op in ("enforce_hdr", "enforce_wake")
+                                and (not active_hdr)
+                                and desired == DimmingState.OFF
+                                and (not needs_mode_fix)
+                                and pwm_active
+                            )
+                            should_enforce = (
+                                enforce_on
+                                and desired != DimmingState.UNKNOWN
+                                and (needs_mode_fix or needs_backlight_sync)
+                            )
+                        if should_enforce:
+                            res2 = self._manager.set_mode(desired, is_hdr=active_hdr)
+                            self._apply_result(res2)
+                        elif enforce_on and needs_pwm_restore:
+                            res2 = self._manager.restore_pwm_if_needed()
+                            self._apply_result(res2)
+                elif op == "restore_pwm_hdr_exit":
+                    if self._manager.is_pwm_handoff_active():
+                        res = self._manager.restore_pwm_if_needed()
+                        self._apply_result(res)
                 elif op == "status":
                     res = self._manager.get_status()
                     self._apply_result(res)
                 elif op == "set_mode" and isinstance(arg, DimmingState):
-                    res = self._manager.set_mode(arg)
+                    with self._lock:
+                        active_hdr = (self._is_hdr is True)
+                    res = self._manager.set_mode(arg, is_hdr=active_hdr)
                     self._apply_result(res)
+                    if res.success and res.snapshot is not None and res.snapshot.state != DimmingState.UNKNOWN:
+                        with self._lock:
+                            self._set_desired_for_active_locked(res.snapshot.state)
+                            try:
+                                save_cli_settings(self._settings, self._settings_path)
+                            except OSError:
+                                pass
                 elif op == "toggle":
-                    res = self._manager.toggle(toggle_target)
+                    with self._lock:
+                        active_hdr = (self._is_hdr is True)
+                    res = self._manager.toggle(toggle_target, is_hdr=active_hdr)
                     self._apply_result(res)
+                    if res.success and res.snapshot is not None and res.snapshot.state != DimmingState.UNKNOWN:
+                        with self._lock:
+                            self._set_desired_for_active_locked(res.snapshot.state)
+                            try:
+                                save_cli_settings(self._settings, self._settings_path)
+                            except OSError:
+                                pass
                 elif op == "diagnostics":
                     res = self._manager.probe_read_only()
                     self._apply_result(res, is_probe=True)
                     with self._lock:
-                        diag_text = format_diagnostics(self._last_result, self._last_probe, self._backend_name)
+                        diag_text = format_diagnostics(
+                            self._last_result,
+                            self._last_probe,
+                            self._backend_name,
+                            self._settings.enforce_mode,
+                            self._get_desired_for_active_locked(),
+                            desired_mode_sdr=self._settings.desired_mode_sdr,
+                            desired_mode_hdr=self._settings.desired_mode_hdr,
+                            is_hdr=self._is_hdr,
+                            hdr_source=self._hdr_source,
+                        )
                     if callable(arg):
                         try:
                             arg(diag_text)
@@ -560,6 +833,8 @@ class TrayController:
             finally:
                 with self._lock:
                     self._busy = False
+                    if op == "toggle":
+                        self._toggle_pending = False
                 self._emit_state()
                 self._queue.task_done()
 
@@ -576,6 +851,12 @@ class TrayController:
             if self._shutting_down:
                 return
             self._shutting_down = True
+            if self._enforce_timer is not None:
+                try:
+                    self._enforce_timer.cancel()
+                except Exception:
+                    pass
+                self._enforce_timer = None
             self._queue.put(None)
         self._worker.join(timeout=timeout_sec)
         self._manager.close()

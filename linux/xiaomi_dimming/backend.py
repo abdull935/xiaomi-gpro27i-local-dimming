@@ -976,9 +976,14 @@ class DimmingEngine:
         return snap
 
     def set_mode(
-        self, s: IDdcSession, target: DimmingState, deadline: Deadline, stats: OpStats
+        self,
+        s: IDdcSession,
+        target: DimmingState,
+        deadline: Deadline,
+        stats: OpStats,
+        is_hdr: bool = False,
     ) -> DimmingSnapshot:
-        return self._set_mode_internal(s, target, None, deadline, stats)
+        return self._set_mode_internal(s, target, None, deadline, stats, is_hdr=is_hdr)
 
     def _set_mode_internal(
         self,
@@ -987,6 +992,7 @@ class DimmingEngine:
         pre_read_or_null: Optional[DimmingSnapshot],
         deadline: Deadline,
         stats: OpStats,
+        is_hdr: bool = False,
     ) -> DimmingSnapshot:
         if target == DimmingState.OFF:
             strength, enable, gain_nibble, param2, floor = 0x00, False, 0x00, 0x00, 0xF5
@@ -1096,17 +1102,21 @@ class DimmingEngine:
                     self._confirmed_42c_preserved_bits = confirmed42c & 0xFB
 
                 if (confirmed42c & 0x04) == 0:
-                    ok_bri, max_bri, cur_bri, _ = self.try_read_vcp(s, 0x10, deadline, stats)
-                    if not ok_bri:
-                        raise DdcTimeoutException(
-                            "Timed out reading VCP 0x10 brightness before enabling Local Dimming."
-                        )
-
-                    if max_bri > 0 and max_bri != 100:
-                        brightness_pct = (cur_bri * 100 + (max_bri // 2)) // max_bri
+                    if is_hdr:
+                        # HDR always requires 100% peak Global Strength (0xFF); never dim HDR with SDR VCP 0x10.
+                        target4b = 0xFF
                     else:
-                        brightness_pct = cur_bri
-                    target4b = DdcCommandPolicy.compute_ld_global_strength(brightness_pct)
+                        ok_bri, max_bri, cur_bri, _ = self.try_read_vcp(s, 0x10, deadline, stats)
+                        if not ok_bri:
+                            raise DdcTimeoutException(
+                                "Timed out reading VCP 0x10 brightness before enabling Local Dimming."
+                            )
+
+                        if max_bri > 0 and max_bri != 100:
+                            brightness_pct = (cur_bri * 100 + (max_bri // 2)) // max_bri
+                        else:
+                            brightness_pct = cur_bri
+                        target4b = DdcCommandPolicy.compute_ld_global_strength(brightness_pct)
 
                     ok4b, pre4b = self.try_read_reg_bound(
                         s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, deadline, stats
@@ -1119,6 +1129,29 @@ class DimmingEngine:
                     pre_vals[8] = confirmed42c
                     tgt_vals[8] = confirmed42c | 0x04
                     will_enter_ld_from_pwm = True
+            elif self._get_entered_ld_from_pwm(s):
+                # Already in LD-SPI mode from an earlier OSD-Off handoff:
+                # In HDR, always force SC2E_4B = 0xFF (100% peak). In SDR, keep synced with VCP 0x10.
+                if is_hdr:
+                    ok4b, pre4b = self.try_read_reg_bound(
+                        s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, deadline, stats
+                    )
+                    if ok4b:
+                        pre_vals[7] = pre4b
+                        tgt_vals[7] = 0xFF
+                else:
+                    ok_bri, max_bri, cur_bri, _ = self.try_read_vcp(s, 0x10, deadline, stats)
+                    if ok_bri:
+                        ok4b, pre4b = self.try_read_reg_bound(
+                            s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, deadline, stats
+                        )
+                        if ok4b:
+                            if max_bri > 0 and max_bri != 100:
+                                brightness_pct = (cur_bri * 100 + (max_bri // 2)) // max_bri
+                            else:
+                                brightness_pct = cur_bri
+                            pre_vals[7] = pre4b
+                            tgt_vals[7] = DdcCommandPolicy.compute_ld_global_strength(brightness_pct)
         elif self._get_entered_ld_from_pwm(s):
             ok42c, raw42c = self.try_read_reg_bound(s, DdcCommandPolicy.REG_BL_MODE_GPIO, deadline, stats)
             if not ok42c:
@@ -1169,7 +1202,7 @@ class DimmingEngine:
             stage_templates: Tuple[Tuple[int, ...], ...] = (
                 (5, 6),           # Stage 1: Raise Floor to 0xF5 first (safe bright floor)
                 (1, 0),           # Stage 2: Disable Enable/Strength (no-op for High->Low)
-                (2, 3, 4, 8),     # Stage 3: Zero Gain/Param2 + restore 0x042C bit 2 -> 0 while LD is OFF
+                (7, 2, 3, 4, 8),  # Stage 3: Sync SC2E_4B (for High/Med->Low) + Gain/Param2 + restore 0x042C bit 2 -> 0
             )
         elif floor_lowering:
             stage_templates = (
@@ -1285,7 +1318,12 @@ class DimmingEngine:
         )
 
     def toggle(
-        self, s: IDdcSession, on_target: DimmingState, deadline: Deadline, stats: OpStats
+        self,
+        s: IDdcSession,
+        on_target: DimmingState,
+        deadline: Deadline,
+        stats: OpStats,
+        is_hdr: bool = False,
     ) -> DimmingSnapshot:
         if on_target not in (DimmingState.HIGH, DimmingState.MEDIUM, DimmingState.LOW):
             on_target = DimmingState.HIGH
@@ -1300,8 +1338,71 @@ class DimmingEngine:
         pre = self.read_snapshot(s, deadline, stats)
         currently_on = (pre.r4a != 0x00) and ((pre.r8c & 0x40) != 0)
         return self._set_mode_internal(
-            s, DimmingState.OFF if currently_on else on_target, pre, deadline, stats
+            s, DimmingState.OFF if currently_on else on_target, pre, deadline, stats, is_hdr=is_hdr
         )
+
+    def is_pwm_handoff_active(self, s: IDdcSession) -> bool:
+        return self._get_entered_ld_from_pwm(s)
+
+    def restore_pwm_if_needed(
+        self, s: IDdcSession, deadline: Deadline, stats: OpStats
+    ) -> DimmingSnapshot:
+        """Called on HDR -> SDR exit when OSD-Off pwm_handoff is active:
+        - If LD is OFF (e.g. monitor reset SC2E on HDR -> SDR modeset): restores
+          RIU 0x042C bit 2 -> 0 (Global-PWM at OSD brightness) and clears pwm_handoff.
+        - If LD is still ON in SDR: re-syncs SC2E_4B to SDR VCP 0x10 LUT so SDR
+          does not stay stuck at 100% HDR peak brightness (0xFF).
+        """
+        if self._cached_gate is None or not self._cached_gate.passed:
+            self._cached_gate = self.evaluate_firmware_gate(s, deadline, stats)
+        if not self._cached_gate.passed:
+            if self._cached_gate.timed_out:
+                raise DdcTimeoutException(self._cached_gate.reason)
+            raise FirmwareNotVerifiedException(self._cached_gate.reason, self._cached_gate)
+
+        snap = self.read_snapshot(s, deadline, stats)
+        if not self._get_entered_ld_from_pwm(s):
+            return snap
+
+        if snap.state != DimmingState.OFF:
+            # LD is still active in SDR: sync SC2E_4B from SDR VCP 0x10 LUT (keep 0x042C bit 2 = 1).
+            ok_bri, max_bri, cur_bri, _ = self.try_read_vcp(s, 0x10, deadline, stats)
+            if ok_bri:
+                ok4b, pre4b = self.try_read_reg_bound(
+                    s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, deadline, stats
+                )
+                if ok4b:
+                    brightness_pct = (
+                        (cur_bri * 100 + (max_bri // 2)) // max_bri
+                        if (max_bri > 0 and max_bri != 100)
+                        else cur_bri
+                    )
+                    target4b = DdcCommandPolicy.compute_ld_global_strength(brightness_pct)
+                    if pre4b != target4b:
+                        self.try_write_reg_verified(
+                            s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, target4b, pre4b, deadline, stats
+                        )
+            return snap
+
+        ok42c, raw42c = self.try_read_reg_bound(s, DdcCommandPolicy.REG_BL_MODE_GPIO, deadline, stats)
+        if not ok42c:
+            raise DdcTimeoutException("Timed out reading RIU 0x042C during HDR -> SDR PWM restore.")
+
+        if (raw42c & 0x04) != 0:
+            ok_c, confirmed42c = self._try_read_reg_consensus(
+                s, DdcCommandPolicy.REG_BL_MODE_GPIO, raw42c, deadline, stats
+            )
+            if not ok_c:
+                raise DdcTimeoutException("Timed out confirming RIU 0x042C consensus during PWM restore.")
+            if (confirmed42c & 0x04) != 0:
+                target42c = confirmed42c & 0xFB
+                if not self.try_write_reg_verified(
+                    s, DdcCommandPolicy.REG_BL_MODE_GPIO, target42c, confirmed42c, deadline, stats
+                ):
+                    raise DdcTimeoutException("Timed out restoring RIU 0x042C bit 2 -> 0 after HDR exit.")
+
+        self._set_entered_ld_from_pwm(s, False)
+        return snap
 
 
 # =========================================================================
@@ -1318,12 +1419,15 @@ class SessionManager:
         engine_factory: Callable[[bool], DimmingEngine],
         use_cross_process_lock: bool = True,
         lock_path: Optional[Path] = None,
+        pwm_state_store: Optional[PwmHandoffStateStore] = None,
     ) -> None:
         self._sync = threading.Lock()
         self._session_factory = session_factory
         self._engine_factory = engine_factory
         self._use_cross_process_lock = use_cross_process_lock
         self._lock_path = lock_path
+        self._pwm_state_store = pwm_state_store
+        self._last_state_key: str = ""
 
         self._active_session: Optional[IDdcSession] = None
         self._active_engine: Optional[DimmingEngine] = None
@@ -1341,7 +1445,7 @@ class SessionManager:
             self._allow_unknown_firmware = allow
             self._close_session_locked()
 
-    def invalidate(self) -> None:
+    def invalidate(self, _reason: str = "") -> None:
         with self._sync:
             self._close_session_locked()
 
@@ -1388,6 +1492,7 @@ class SessionManager:
                 assert self._active_engine is not None
                 vendor = self._active_session.gpu_vendor
                 conn = self._active_session.connector
+                self._last_state_key = f"{self._active_session.edid_model}:{self._active_session.connector}"
 
                 deadline = Deadline(deadline_ms)
                 snap = body(self._active_session, self._active_engine, deadline, stats)
@@ -1429,16 +1534,30 @@ class SessionManager:
             lambda s, eng, dl, st: eng.warm_status(s, dl, st),
         )
 
-    def set_mode(self, mode: DimmingState) -> OperationResult:
+    def set_mode(self, mode: DimmingState, is_hdr: bool = False) -> OperationResult:
         return self._execute(
             DimmingEngine.DEFAULT_SET_DEADLINE_MS,
-            lambda s, eng, dl, st: eng.set_mode(s, mode, dl, st),
+            lambda s, eng, dl, st: eng.set_mode(s, mode, dl, st, is_hdr=is_hdr),
         )
 
-    def toggle(self, on_target: DimmingState) -> OperationResult:
+    def toggle(self, on_target: DimmingState, is_hdr: bool = False) -> OperationResult:
         return self._execute(
             DimmingEngine.DEFAULT_SET_DEADLINE_MS,
-            lambda s, eng, dl, st: eng.toggle(s, on_target, dl, st),
+            lambda s, eng, dl, st: eng.toggle(s, on_target, dl, st, is_hdr=is_hdr),
+        )
+
+    def is_pwm_handoff_active(self) -> bool:
+        with self._sync:
+            if self._active_session is not None and self._active_engine is not None:
+                return self._active_engine.is_pwm_handoff_active(self._active_session)
+            if self._pwm_state_store is not None and self._last_state_key:
+                return self._pwm_state_store.get_entered_from_pwm(self._last_state_key)
+        return False
+
+    def restore_pwm_if_needed(self) -> OperationResult:
+        return self._execute(
+            DimmingEngine.DEFAULT_SET_DEADLINE_MS,
+            lambda s, eng, dl, st: eng.restore_pwm_if_needed(s, dl, st),
         )
 
     def probe_read_only(self) -> OperationResult:
@@ -1472,6 +1591,11 @@ class SessionManager:
                 stats=res.stats,
             )
         return res
+
+    def invalidate(self, _reason: str = "") -> None:
+        with self._sync:
+            if not self._disposed:
+                self._close_session_locked()
 
     def close(self) -> None:
         with self._sync:
@@ -1508,6 +1632,7 @@ def create_linux_session_manager(
             pwm_state_store=state_store,
         ),
         use_cross_process_lock=True,
+        pwm_state_store=state_store,
     )
     mgr.set_allow_unknown_firmware(allow_unknown_firmware)
     return mgr

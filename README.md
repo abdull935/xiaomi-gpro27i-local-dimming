@@ -36,6 +36,9 @@ This tool uses the monitor's MediaTek/MStar `CMD 0xCC` Table #1 DDC/CI scaler re
 3. Press **`Ctrl + Alt + F11`** (or **left-click** the tray icon) to toggle **Off ↔ High**.
 4. Right-click the tray icon to choose **High / Medium / Low / Off**, or open **Settings ▸** to configure **Toggle Target**, **Global Hotkey**, **Left-Click Action**, **Enforce Chosen Mode**, **Light / Dark Theme**, **Start with Windows**, or **Copy Diagnostics**.
 
+> [!TIP]
+> **Recommended setup:** Due to a limitation in the monitor's firmware (brightness controls don't update live while Local Dimming is forced on from OSD-Off), leave **Local Dimming = High** in your monitor's OSD, control it from this app, and turn **Settings ▸ Enforce Chosen Mode** on. That way SDR and HDR switch automatically and monitor brightness works live at all times.
+
 > **Intel GPU users on Windows (short note):**
 > Intel's Windows graphics driver requires Administrator privileges for DDC/CI writes. Just double-click `XiaomiDimming.exe`, right-click the tray icon and click **Restart as Administrator** once, then tick **Settings ▸ Start with Windows** — after that it launches automatically on every reboot with **no UAC popups**. *(AMD, NVIDIA, and Linux users do not need Admin.)*
 
@@ -117,7 +120,7 @@ This utility was **self-reviewed** (not externally audited); see **[SECURITY.md]
 
 - **Pure user-mode .NET 4.8 x64 binary (`asInvoker`) & stdlib Python 3 Linux bundles** — zero kernel drivers (no `WinRing0.sys`), zero process memory access/injection, zero `SetWindowsHookEx` hooks, zero screen overlays, zero network traffic.
 - **Anti-DLL Hijacking** — loads `atiadlxx.dll`, `nvapi64.dll`, and `ControlLib.dll` strictly from `C:\Windows\System32` via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
-- **Transparent source & 50 automated safety tests** — dependency-free C# source in [`src/`](src/) (**27 Windows self-tests** in [`tests/`](tests/)) and Python source in [`linux/`](linux/) (**23 Linux unit tests** in [`linux/tests/`](linux/tests/)).
+- **Transparent source & 59 automated safety tests** — dependency-free C# source in [`src/`](src/) (**28 Windows self-tests** in [`tests/`](tests/)) and Python source in [`linux/`](linux/) (**31 Linux unit tests** in [`linux/tests/`](linux/tests/)).
 
 > **Windows SmartScreen note:** Because this is a free, open-source, unsigned binary (no EV code-signing certificate), Windows Defender SmartScreen may warn on first download. You can inspect [`src/`](src/) and build locally.
 >

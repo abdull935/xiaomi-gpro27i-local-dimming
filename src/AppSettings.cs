@@ -308,7 +308,13 @@ namespace XiaomiDimming
         private const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002u;
         private const uint DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2u;
         private const uint DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO = 9u;
+        private const uint DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 = 15u;
         private const uint ADVANCED_COLOR_ENABLED_BIT = 0x00000002u;
+        private const uint WIDE_COLOR_ENFORCED_BIT = 0x00000004u;
+
+        internal const uint DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR = 0u;
+        internal const uint DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG = 1u; // Windows 11 Auto Color Management (ACM) in SDR
+        internal const uint DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR = 2u;
 
         // Raw EDID bytes 8-11: XMI27B2 = 61 A9 B2 27 -> Mfg=0xA961, Prod=0x27B2
         //                      XMIB015 = 61 A9 15 B0 -> Mfg=0xA961, Prod=0xB015
@@ -411,6 +417,16 @@ namespace XiaomiDimming
             public uint bitsPerColorChannel;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2
+        {
+            public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+            public uint value;
+            public uint colorEncoding;
+            public uint bitsPerColorChannel;
+            public uint activeColorMode;
+        }
+
         [DllImport("user32.dll")]
         private static extern int GetDisplayConfigBufferSizes(
             uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
@@ -428,6 +444,9 @@ namespace XiaomiDimming
         [DllImport("user32.dll")]
         private static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO colorInfo);
 
+        [DllImport("user32.dll")]
+        private static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 colorInfo2);
+
         internal static bool IsSupportedMonitorEdid(ushort mfgId, ushort prodId)
         {
             bool mfgMatch = (mfgId == EDID_MFG_XMI_LE || mfgId == EDID_MFG_XMI_BE);
@@ -436,11 +455,78 @@ namespace XiaomiDimming
         }
 
         /// <summary>
-        /// Returns true if Windows HDR (Advanced Color) is currently enabled on the connected
-        /// Xiaomi/Redmi G Pro 27i target (or falls back to any active display if EDID is unavailable).
+        /// Classifies Win11 24H2+ GET_ADVANCED_COLOR_INFO_2.activeColorMode strictly:
+        /// only DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR (2) is HDR; SDR (0) and WCG/ACM (1) are SDR.
+        /// </summary>
+        internal static bool ClassifyColorInfo2IsHdr(uint activeColorMode, out bool isAcm)
+        {
+            isAcm = (activeColorMode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG);
+            return activeColorMode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR;
+        }
+
+        /// <summary>
+        /// Legacy Win10 / pre-24H2 fallback: advancedColorEnabled (bit 1) without wideColorEnforced (bit 2, ACM).
+        /// </summary>
+        internal static bool ClassifyLegacyColorInfoIsHdr(uint value, out bool isAcm)
+        {
+            bool enabled = (value & ADVANCED_COLOR_ENABLED_BIT) != 0;
+            bool wcg = (value & WIDE_COLOR_ENFORCED_BIT) != 0;
+            isAcm = enabled && wcg;
+            return enabled && !wcg;
+        }
+
+        private static void QueryTargetColorMode(LUID adapterId, uint targetId, out bool isHdr, out bool isAcm)
+        {
+            isHdr = false;
+            isAcm = false;
+
+            // 1. Prefer Windows 11 24H2+ GET_ADVANCED_COLOR_INFO_2 (cleanly separates HDR from SDR ACM/WCG)
+            var colorInfo2 = new DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2();
+            colorInfo2.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2;
+            colorInfo2.header.size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2));
+            colorInfo2.header.adapterId = adapterId;
+            colorInfo2.header.id = targetId;
+
+            if (DisplayConfigGetDeviceInfo(ref colorInfo2) == 0)
+            {
+                isHdr = ClassifyColorInfo2IsHdr(colorInfo2.activeColorMode, out isAcm);
+                return;
+            }
+
+            // 2. Fallback for Windows 10 / pre-24H2 Windows 11
+            var colorInfo = new DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO();
+            colorInfo.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+            colorInfo.header.size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO));
+            colorInfo.header.adapterId = adapterId;
+            colorInfo.header.id = targetId;
+
+            if (DisplayConfigGetDeviceInfo(ref colorInfo) == 0)
+            {
+                isHdr = ClassifyLegacyColorInfoIsHdr(colorInfo.value, out isAcm);
+            }
+        }
+
+        /// <summary>
+        /// Returns true if Windows HDR is currently enabled on the connected Xiaomi/Redmi G Pro 27i target
+        /// (never confuses Windows 11 SDR Auto Color Management / WCG with HDR).
         /// </summary>
         public static bool IsHdrActiveOnSupportedMonitor()
         {
+            bool isAcm;
+            return GetColorStateOnSupportedMonitor(out isAcm);
+        }
+
+        public static string GetActiveColorModeLabel()
+        {
+            bool isAcm;
+            bool isHdr = GetColorStateOnSupportedMonitor(out isAcm);
+            if (isHdr) return "HDR";
+            return isAcm ? "SDR (ACM)" : "SDR";
+        }
+
+        private static bool GetColorStateOnSupportedMonitor(out bool isAcmOut)
+        {
+            isAcmOut = false;
             try
             {
                 uint pathCount, modeCount;
@@ -456,24 +542,17 @@ namespace XiaomiDimming
 
                 bool matchedSupportedTarget = false;
                 bool anyHdrActive = false;
+                bool anyAcmActive = false;
 
                 for (int i = 0; i < (int)pathCount; i++)
                 {
                     LUID adapterId = paths[i].targetInfo.adapterId;
                     uint targetId = paths[i].targetInfo.id;
 
-                    var colorInfo = new DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO();
-                    colorInfo.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
-                    colorInfo.header.size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO));
-                    colorInfo.header.adapterId = adapterId;
-                    colorInfo.header.id = targetId;
-
-                    bool targetHdr = false;
-                    if (DisplayConfigGetDeviceInfo(ref colorInfo) == 0)
-                    {
-                        targetHdr = (colorInfo.value & ADVANCED_COLOR_ENABLED_BIT) != 0;
-                        if (targetHdr) anyHdrActive = true;
-                    }
+                    bool targetHdr, targetAcm;
+                    QueryTargetColorMode(adapterId, targetId, out targetHdr, out targetAcm);
+                    if (targetHdr) anyHdrActive = true;
+                    if (targetAcm) anyAcmActive = true;
 
                     var targetName = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
                     targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
@@ -485,11 +564,14 @@ namespace XiaomiDimming
                         IsSupportedMonitorEdid(targetName.edidManufactureId, targetName.edidProductCodeId))
                     {
                         matchedSupportedTarget = true;
+                        isAcmOut = targetAcm;
                         if (targetHdr) return true;
                     }
                 }
 
-                return matchedSupportedTarget ? false : anyHdrActive;
+                if (matchedSupportedTarget) return false;
+                isAcmOut = anyAcmActive;
+                return anyHdrActive;
             }
             catch
             {

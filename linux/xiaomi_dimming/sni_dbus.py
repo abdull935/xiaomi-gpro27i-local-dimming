@@ -136,12 +136,134 @@ _ID_SETTINGS = 10
 _ID_TGT_HIGH = 11
 _ID_TGT_MED = 12
 _ID_SEP_S1 = 13
+_ID_ENFORCE = 20
 _ID_AUTOSTART = 14
 _ID_SEP_S2 = 15
 _ID_DIAG = 16
 _ID_HOTKEY = 17
 _ID_SEP4 = 18
 _ID_EXIT = 19
+
+
+def attach_dbus_wake_monitor(controller: TrayController) -> Callable[[], None]:
+    """Subscribes to standard Linux D-Bus sleep/resume/unlock/DPMS/display-wake signals
+    (0% idle CPU, zero polling). Returns a cleanup callback to unsubscribe cleanly.
+    """
+    subs: List[Tuple[object, int]] = []
+    try:
+        from gi.repository import Gio
+    except Exception:
+        return lambda: None
+
+    def _on_bool_false_signal(reason: str, delay_sec: float):
+        def _cb(_conn, _sender, _path, _iface, _sig, params) -> None:
+            try:
+                vals = params.unpack()
+                if vals and vals[0] is False:
+                    controller.request_enforce_refresh(reason, delay_sec)
+            except Exception:
+                pass
+        return _cb
+
+    def _on_any_wake_signal(reason: str, delay_sec: float):
+        def _cb(_conn, _sender, _path, _iface, _sig, _params) -> None:
+            try:
+                controller.request_enforce_refresh(reason, delay_sec)
+            except Exception:
+                pass
+        return _cb
+
+    def _on_mutter_props(_conn, _sender, _path, _iface, _sig, params) -> None:
+        try:
+            iface_name, changed, _invalidated = params.unpack()
+            if iface_name == "org.gnome.Mutter.DisplayConfig" and changed.get("PowerSaveMode") == 0:
+                controller.request_enforce_refresh("GnomeDpmsWake", 2.0)
+        except Exception:
+            pass
+
+    # System bus: systemd-logind PrepareForSleep(false) & Session.Unlock
+    try:
+        sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        sid = sys_bus.signal_subscribe(
+            "org.freedesktop.login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            "/org/freedesktop/login1",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            _on_bool_false_signal("PrepareForSleep", 2.5),
+        )
+        subs.append((sys_bus, sid))
+        sid2 = sys_bus.signal_subscribe(
+            "org.freedesktop.login1",
+            "org.freedesktop.login1.Session",
+            "Unlock",
+            None,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            _on_any_wake_signal("Login1Unlock", 2.0),
+        )
+        subs.append((sys_bus, sid2))
+    except Exception:
+        pass
+
+    # Session bus: ScreenSaver ActiveChanged(false), GNOME Mutter DPMS/MonitorsChanged, KDE KScreen/Solid
+    try:
+        sess_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        for iface, reason in (
+            ("org.freedesktop.ScreenSaver", "ScreenSaverWake"),
+            ("org.gnome.ScreenSaver", "GnomeScreenSaverWake"),
+        ):
+            sid = sess_bus.signal_subscribe(
+                None, iface, "ActiveChanged", None, None,
+                Gio.DBusSignalFlags.NONE, _on_bool_false_signal(reason, 2.0),
+            )
+            subs.append((sess_bus, sid))
+
+        subs.append((sess_bus, sess_bus.signal_subscribe(
+            None, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+            "/org/gnome/Mutter/DisplayConfig", None,
+            Gio.DBusSignalFlags.NONE, _on_mutter_props,
+        )))
+        subs.append((sess_bus, sess_bus.signal_subscribe(
+            None, "org.gnome.Mutter.DisplayConfig", "MonitorsChanged",
+            None, None, Gio.DBusSignalFlags.NONE, _on_any_wake_signal("MonitorsChanged", 2.5),
+        )))
+        subs.append((sess_bus, sess_bus.signal_subscribe(
+            None, "org.kde.KScreen", "configChanged",
+            None, None, Gio.DBusSignalFlags.NONE, _on_any_wake_signal("KScreenConfigChanged", 2.5),
+        )))
+        subs.append((sess_bus, sess_bus.signal_subscribe(
+            None, "org.kde.Solid.PowerManagement", "resumingFromSuspend",
+            None, None, Gio.DBusSignalFlags.NONE, _on_any_wake_signal("KdeResume", 2.5),
+        )))
+    except Exception:
+        pass
+
+    def _cleanup() -> None:
+        for b, sid in subs:
+            try:
+                b.signal_unsubscribe(sid)
+            except Exception:
+                pass
+        subs.clear()
+
+    return _cleanup
+
+
+_CTRL_BUS_NAME = "org.xiaomi.Dimming"
+_CTRL_OBJ_PATH = "/org/xiaomi/Dimming"
+_CTRL_XML = """
+<node>
+  <interface name="org.xiaomi.Dimming">
+    <method name="Trigger">
+      <arg name="command" type="s" direction="in"/>
+      <arg name="target" type="s" direction="in"/>
+      <arg name="accepted" type="b" direction="out"/>
+    </method>
+  </interface>
+</node>
+"""
 
 
 def _show_native_info_dialog(title: str, body: str) -> None:
@@ -235,6 +357,12 @@ def run_sni_dbus_backend(
                 "enabled": _v_bool(not exiting[0]),
             },
             _ID_SEP_S1: {"type": _v_str("separator")},
+            _ID_ENFORCE: {
+                "label": _v_str("Enforce Chosen Mode"),
+                "toggle-type": _v_str("checkmark"),
+                "toggle-state": _v_int(1 if st.enforce_mode else 0),
+                "enabled": _v_bool(not exiting[0]),
+            },
             _ID_AUTOSTART: {
                 "label": _v_str("Start on Login"),
                 "toggle-type": _v_str("checkmark"),
@@ -255,7 +383,7 @@ def run_sni_dbus_backend(
             ],
             _ID_SETTINGS: [
                 _ID_TGT_HIGH, _ID_TGT_MED, _ID_SEP_S1,
-                _ID_AUTOSTART, _ID_SEP_S2, _ID_DIAG, _ID_HOTKEY,
+                _ID_ENFORCE, _ID_AUTOSTART, _ID_SEP_S2, _ID_DIAG, _ID_HOTKEY,
             ],
         }
         return (props, children)
@@ -315,6 +443,8 @@ def run_sni_dbus_backend(
             controller.set_toggle_target(DimmingState.HIGH)
         elif item_id == _ID_TGT_MED:
             controller.set_toggle_target(DimmingState.MEDIUM)
+        elif item_id == _ID_ENFORCE:
+            controller.set_enforce_mode(not state_box[0].enforce_mode)
         elif item_id == _ID_AUTOSTART:
             controller.set_autostart(not state_box[0].autostart_enabled)
         elif item_id == _ID_DIAG:
@@ -411,14 +541,49 @@ def run_sni_dbus_backend(
             return GLib.Variant("as", [str(icon_dir)])
         return None
 
+    def _ctrl_method_call(_conn, _sender, _path, _iface, method, params, invocation) -> None:
+        if method == "Trigger":
+            cmd, tgt = params.unpack()
+            cmd_l = (cmd or "").strip().lower()
+            tgt_l = (tgt or "").strip().lower()
+            accepted = False
+            if not exiting[0]:
+                if cmd_l == "toggle":
+                    if tgt_l in ("high", "medium", "med", "low"):
+                        m = DimmingState.MEDIUM if tgt_l in ("medium", "med") else (
+                            DimmingState.LOW if tgt_l == "low" else DimmingState.HIGH
+                        )
+                        controller.set_toggle_target(m)
+                    controller.request_toggle_debounced()
+                    # Always report handled=True so CLI does not fall back to direct I2C when spam is dropped
+                    accepted = True
+                elif cmd_l in ("high", "on"):
+                    accepted = controller.request_set_mode(DimmingState.HIGH)
+                elif cmd_l in ("medium", "med"):
+                    accepted = controller.request_set_mode(DimmingState.MEDIUM)
+                elif cmd_l == "low":
+                    accepted = controller.request_set_mode(DimmingState.LOW)
+                elif cmd_l == "off":
+                    accepted = controller.request_set_mode(DimmingState.OFF)
+            invocation.return_value(GLib.Variant("(b)", (accepted,)))
+            return
+        invocation.return_value(None)
+
     sni_info = Gio.DBusNodeInfo.new_for_xml(_SNI_XML)
     menu_info = Gio.DBusNodeInfo.new_for_xml(_DBUSMENU_XML)
+    ctrl_info = Gio.DBusNodeInfo.new_for_xml(_CTRL_XML)
 
     sni_reg = bus.register_object(
         "/StatusNotifierItem", sni_info.interfaces[0], _sni_method_call, _sni_get_prop, None
     )
     menu_reg = bus.register_object(
         "/MenuBar", menu_info.interfaces[0], _menu_method_call, _menu_get_prop, None
+    )
+    ctrl_reg = bus.register_object(
+        _CTRL_OBJ_PATH, ctrl_info.interfaces[0], _ctrl_method_call, None, None
+    )
+    ctrl_name_id = Gio.bus_own_name_on_connection(
+        bus, _CTRL_BUS_NAME, Gio.BusNameOwnerFlags.NONE, None, None
     )
 
     def _register_with_watcher() -> None:
@@ -475,6 +640,7 @@ def run_sni_dbus_backend(
         GLib.idle_add(_apply)
 
     controller.set_state_listener(_on_state)
+    cleanup_wake = attach_dbus_wake_monitor(controller)
     controller.request_warm_status()
 
     try:
@@ -486,8 +652,11 @@ def run_sni_dbus_backend(
     try:
         loop.run()
     finally:
+        cleanup_wake()
         try:
+            Gio.bus_unown_name(ctrl_name_id)
             bus.signal_unsubscribe(watcher_sub)
+            bus.unregister_object(ctrl_reg)
             bus.unregister_object(sni_reg)
             bus.unregister_object(menu_reg)
         except Exception:

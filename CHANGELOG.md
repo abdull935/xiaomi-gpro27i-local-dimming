@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.1] - 2026-12-21
+
+### Fix Windows 11 ACM/HDR Detection, OSD-Off Brightness, Mixed-DPI Scaling & Linux Enforce Mode
+- **Fixed Windows 11 Auto Color Management (ACM) breaking SDR/HDR Enforce (Issue #7):** Updated `WindowsHdrDetector` to query Windows 11 24H2+ `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2` (`type = 15`), strictly treating only `activeColorMode == HDR (2)` as HDR while keeping `WCG / ACM (1)` and `SDR (0)` as SDR (with legacy `!wideColorEnforced` fallback for Windows 10 / pre-24H2). Diagnostics now show `Active=SDR`, `Active=SDR (ACM)`, or `Active=HDR`.
+- **Fixed brightness jumping to 100% on HDR → SDR and dropping to SDR brightness in HDR (Issue #7):** Preserves `pwm_handoff.flag` across `DisplaySettingsChanged`, exposes `RIU 0x042C` in `WarmStatus`, restores Global PWM (`bit 2 -> 0`) when returning to SDR (both with Enforce Mode on and off), always keeps `SC2E_4B = 0xFF` (100% peak brightness) in HDR, and re-syncs `SC2E_4B` on `High/Medium -> Low` transitions in both Windows and Linux.
+- **Fixed giant tray menu when switching from a 4K primary display to 1440p/1080p:** Menu fonts now use `GraphicsUnit.Pixel` computed directly from the active monitor's DPI under the cursor, preventing WinForms' stale startup-DPI blowup.
+- **Debounced idle RAM trim after hotkey presses:** Spamming the global hotkey now returns working set to ~1–2 MB automatically ~2 seconds after you stop.
+- **Linux `Enforce Chosen Mode` & Wayland HDR support:** Added **Settings ▸ Enforce Chosen Mode** with separate SDR/HDR memory across all Linux GUI backends, using a zero-polling D-Bus wake listener (`login1`, `ScreenSaver`, GNOME Mutter, KDE KScreen/Solid) and an event-driven pure-stdlib Wayland HDR listener (`wp_color_manager_v1` + `kde_output_device_v2`, 0% idle CPU), plus OSD-Off HDR `SC2E_4B = 0xFF` & `High ↔ Medium ↔ Low` brightness sync.
+- **59 automated safety tests:** 28 Windows SelfTests + 31 Linux unit tests.
+
 ## [1.3.0] - 2026-12-16
 
 ### Intel GPU Support, Linux Support, Updated Windows Tray UI & SDR/HDR Enforce

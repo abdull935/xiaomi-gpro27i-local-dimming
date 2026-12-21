@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +20,10 @@ from .protocol import DimmingState, OperationErrorKind, OperationResult, OpStats
 class CliSettings:
     toggle_target: DimmingState = DimmingState.HIGH
     allow_unknown_firmware: bool = False
+    enforce_mode: bool = False
+    desired_mode: DimmingState = DimmingState.OFF
+    desired_mode_sdr: DimmingState = DimmingState.OFF
+    desired_mode_hdr: DimmingState = DimmingState.OFF
 
     @staticmethod
     def default_config_path() -> Path:
@@ -26,10 +32,24 @@ class CliSettings:
             return Path(xdg) / "xiaomi-dimming" / "config.txt"
         return Path.home() / ".config" / "xiaomi-dimming" / "config.txt"
 
+    @staticmethod
+    def _parse_mode(vl: str) -> Optional[DimmingState]:
+        if vl == "high":
+            return DimmingState.HIGH
+        if vl in ("medium", "med"):
+            return DimmingState.MEDIUM
+        if vl == "low":
+            return DimmingState.LOW
+        if vl == "off":
+            return DimmingState.OFF
+        return None
+
     @classmethod
     def load(cls, path: Optional[Path] = None) -> "CliSettings":
         cfg_path = path or cls.default_config_path()
         settings = cls()
+        has_sdr = False
+        has_hdr = False
         try:
             if cfg_path.is_file():
                 for raw_line in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -48,8 +68,28 @@ class CliSettings:
                             settings.toggle_target = DimmingState.HIGH
                     elif kl == "allow_unknown_firmware":
                         settings.allow_unknown_firmware = vl in ("true", "1")
+                    elif kl == "enforce_mode":
+                        settings.enforce_mode = vl in ("true", "1")
+                    elif kl == "desired_mode":
+                        m = cls._parse_mode(vl)
+                        if m is not None:
+                            settings.desired_mode = m
+                    elif kl == "desired_mode_sdr":
+                        m = cls._parse_mode(vl)
+                        if m is not None:
+                            settings.desired_mode_sdr = m
+                            has_sdr = True
+                    elif kl == "desired_mode_hdr":
+                        m = cls._parse_mode(vl)
+                        if m is not None:
+                            settings.desired_mode_hdr = m
+                            has_hdr = True
         except OSError:
             pass
+        if not has_sdr:
+            settings.desired_mode_sdr = settings.desired_mode
+        if not has_hdr:
+            settings.desired_mode_hdr = settings.desired_mode
         return settings
 
 
@@ -214,6 +254,38 @@ def _write_json_output(w: TextIO, command: str, res: OperationResult) -> None:
     w.write(json.dumps(obj, separators=(",", ":")) + "\n")
 
 
+def _try_delegate_to_running_tray(command: str, target_override: Optional[DimmingState]) -> bool:
+    """If the Xiaomi Dimming tray GUI is running on session D-Bus, delegate write commands
+    to it so hotkeys (e.g. Ctrl+Shift+Z) stay 100% in sync with SDR/HDR Enforce memory,
+    HDR SC2E_4B=0xFF protection, and the tray icon.
+    """
+    if command not in ("toggle", "high", "on", "medium", "med", "low", "off"):
+        return False
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS") and not os.environ.get("XDG_RUNTIME_DIR"):
+        return False
+    gdbus = shutil.which("gdbus")
+    if not gdbus:
+        return False
+    tgt = target_override.value.lower() if target_override is not None else ""
+    try:
+        proc = subprocess.run(
+            [
+                gdbus, "call", "--session",
+                "--dest", "org.xiaomi.Dimming",
+                "--object-path", "/org/xiaomi/Dimming",
+                "--method", "org.xiaomi.Dimming.Trigger",
+                command, tgt,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            text=True,
+        )
+        return proc.returncode == 0 and "true" in (proc.stdout or "").lower()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def run_cli(
     args: Sequence[str],
     settings: Optional[CliSettings] = None,
@@ -296,6 +368,14 @@ def run_cli(
     local_mgr: Optional[SessionManager] = None
     try:
         mgr = manager_override
+        if (
+            mgr is None
+            and not json_mode
+            and explicit_bus is None
+            and _try_delegate_to_running_tray(command, target_override)
+        ):
+            out.write(f"Xiaomi G Pro 27i: Delegated '{command}' to running tray.\n")
+            return 0
         if mgr is None:
             local_mgr = create_linux_session_manager(
                 explicit_bus=explicit_bus,

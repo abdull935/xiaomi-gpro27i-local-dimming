@@ -1,4 +1,4 @@
-# Xiaomi G Pro 27i — Linux CLI & Tray GUI (v1.3.0)
+# Xiaomi G Pro 27i — Linux CLI & Tray GUI (v1.3.1)
 
 Zero-`pip` Python 3 Linux port of the Windows **Xiaomi G Pro 27i (`XMI27B2`)** and **Redmi G Pro 27 CN (`XMIB015`)** Mini LED Local Dimming controller.
 

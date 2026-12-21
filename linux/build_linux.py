@@ -37,6 +37,7 @@ CLI_MODULES: Tuple[str, ...] = (
 GUI_MODULES: Tuple[str, ...] = CLI_MODULES + (
     "icons.py",
     "gui_core.py",
+    "wayland_hdr.py",
     "sni_dbus.py",
     "gui.py",
 )

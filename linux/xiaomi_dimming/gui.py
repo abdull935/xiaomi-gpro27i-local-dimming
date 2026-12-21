@@ -205,6 +205,10 @@ class _GtkMenuBundle:
 
         settings_sub.append(Gtk.SeparatorMenuItem())
 
+        self.enforce_item = Gtk.CheckMenuItem(label="Enforce Chosen Mode")
+        self.enforce_item.connect("toggled", self._on_enforce_toggled)
+        settings_sub.append(self.enforce_item)
+
         self.autostart_item = Gtk.CheckMenuItem(label="Start on Login")
         self.autostart_item.connect("toggled", self._on_autostart_toggled)
         settings_sub.append(self.autostart_item)
@@ -244,6 +248,11 @@ class _GtkMenuBundle:
             if widget.get_active():
                 self._controller.set_toggle_target(target)
         return _handler
+
+    def _on_enforce_toggled(self, widget) -> None:
+        if self._syncing:
+            return
+        self._controller.set_enforce_mode(bool(widget.get_active()))
 
     def _on_autostart_toggled(self, widget) -> None:
         if self._syncing:
@@ -312,6 +321,7 @@ class _GtkMenuBundle:
 
             self.target_high_item.set_active(state.toggle_target == DimmingState.HIGH)
             self.target_med_item.set_active(state.toggle_target == DimmingState.MEDIUM)
+            self.enforce_item.set_active(state.enforce_mode)
             self.autostart_item.set_active(state.autostart_enabled)
             self.copy_diag_item.set_sensitive(not state.busy)
         finally:
@@ -376,7 +386,12 @@ def _run_appindicator_backend(
     except Exception:
         pass
 
-    Gtk.main()
+    from .sni_dbus import attach_dbus_wake_monitor
+    cleanup_wake = attach_dbus_wake_monitor(controller)
+    try:
+        Gtk.main()
+    finally:
+        cleanup_wake()
     return 0
 
 
@@ -438,7 +453,12 @@ def _run_gtk_statusicon_backend(
     except Exception:
         pass
 
-    Gtk.main()
+    from .sni_dbus import attach_dbus_wake_monitor
+    cleanup_wake = attach_dbus_wake_monitor(controller)
+    try:
+        Gtk.main()
+    finally:
+        cleanup_wake()
     return 0
 
 
@@ -525,6 +545,12 @@ def _run_qt_tray_backend(
     )
 
     settings_menu.addSeparator()
+    enforce_act = settings_menu.addAction("Enforce Chosen Mode")
+    enforce_act.setCheckable(True)
+    enforce_act.triggered.connect(
+        lambda checked=False: (not syncing[0]) and controller.set_enforce_mode(bool(checked))
+    )
+
     autostart_act = settings_menu.addAction("Start on Login")
     autostart_act.setCheckable(True)
     autostart_act.triggered.connect(
@@ -613,6 +639,7 @@ def _run_qt_tray_backend(
                 act.setEnabled(not state.busy)
             tgt_high_act.setChecked(state.toggle_target == DimmingState.HIGH)
             tgt_med_act.setChecked(state.toggle_target == DimmingState.MEDIUM)
+            enforce_act.setChecked(state.enforce_mode)
             autostart_act.setChecked(state.autostart_enabled)
             copy_diag_act.setEnabled(not state.busy)
         finally:
@@ -691,6 +718,10 @@ def _run_gtk_window_fallback(controller: TrayController, icon_paths: Dict[str, P
     target_row.pack_start(rb_high, False, False, 0)
     target_row.pack_start(rb_med, False, False, 0)
     vbox.pack_start(target_row, False, False, 0)
+
+    enforce_chk = Gtk.CheckButton(label="Enforce Chosen Mode (re-apply after wake/resume)")
+    enforce_chk.connect("toggled", lambda w: (not syncing[0]) and controller.set_enforce_mode(bool(w.get_active())))
+    vbox.pack_start(enforce_chk, False, False, 0)
 
     autostart_chk = Gtk.CheckButton(label="Start on Login (~/.config/autostart)")
     autostart_chk.connect("toggled", lambda w: (not syncing[0]) and controller.set_autostart(bool(w.get_active())))
@@ -776,6 +807,7 @@ def _run_gtk_window_fallback(controller: TrayController, icon_paths: Dict[str, P
                     btn.set_label(f"● {m.value}" if state.current_mode == m else m.value)
                 rb_high.set_active(state.toggle_target == DimmingState.HIGH)
                 rb_med.set_active(state.toggle_target == DimmingState.MEDIUM)
+                enforce_chk.set_active(state.enforce_mode)
                 autostart_chk.set_active(state.autostart_enabled)
                 diag_btn.set_sensitive(not state.busy)
             finally:
@@ -787,7 +819,12 @@ def _run_gtk_window_fallback(controller: TrayController, icon_paths: Dict[str, P
     controller.set_state_listener(_on_state)
     win.show_all()
     controller.request_warm_status()
-    Gtk.main()
+    from .sni_dbus import attach_dbus_wake_monitor
+    cleanup_wake = attach_dbus_wake_monitor(controller)
+    try:
+        Gtk.main()
+    finally:
+        cleanup_wake()
     return 0
 
 
@@ -802,6 +839,7 @@ def _run_tk_window_fallback(controller: TrayController) -> int:
 
     status_var = tk.StringVar(value="Initializing...")
     target_var = tk.StringVar(value="High")
+    enforce_var = tk.BooleanVar(value=False)
     autostart_var = tk.BooleanVar(value=False)
     exiting = [False]
     syncing = [False]
@@ -832,6 +870,11 @@ def _run_tk_window_fallback(controller: TrayController) -> int:
         t_row, text="Medium", variable=target_var, value="Medium",
         command=lambda: (not syncing[0]) and controller.set_toggle_target(DimmingState.MEDIUM),
     ).pack(side="left")
+
+    tk.Checkbutton(
+        frame, text="Enforce Chosen Mode (re-apply after wake/resume)", variable=enforce_var,
+        command=lambda: (not syncing[0]) and controller.set_enforce_mode(bool(enforce_var.get())),
+    ).pack(anchor="w", pady=(0, 2))
 
     tk.Checkbutton(
         frame, text="Start on Login (~/.config/autostart)", variable=autostart_var,
@@ -895,6 +938,7 @@ def _run_tk_window_fallback(controller: TrayController) -> int:
                         state="disabled" if state.busy else "normal",
                     )
                 target_var.set(state.toggle_target.value)
+                enforce_var.set(state.enforce_mode)
                 autostart_var.set(state.autostart_enabled)
             finally:
                 syncing[0] = False
@@ -1049,9 +1093,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             settings=settings,
             autostart=autostart,
         )
+        hdr_watcher = None
+        try:
+            from .wayland_hdr import WaylandHdrWatcher
+
+            hdr_watcher = WaylandHdrWatcher(
+                on_hdr_changed=lambda is_hdr, out_name: controller.on_hdr_state_changed(
+                    is_hdr,
+                    output_name=out_name,
+                    hdr_source=hdr_watcher.active_protocol if hdr_watcher is not None else "wayland",
+                ),
+            )
+            if hdr_watcher.start():
+                controller.set_connector_listener(hdr_watcher.set_target_connector)
+            else:
+                hdr_watcher = None
+        except Exception:
+            hdr_watcher = None
         try:
             return select_and_run_backend(backend_pref, controller, icon_dir, icon_paths)
         finally:
+            if hdr_watcher is not None:
+                try:
+                    hdr_watcher.stop()
+                except Exception:
+                    pass
             controller.shutdown()
     finally:
         inst_lock.release()

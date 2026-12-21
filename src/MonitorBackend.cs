@@ -1568,6 +1568,7 @@ namespace XiaomiDimming
         private readonly Action<int> sleep;
         private readonly string pwmHandoffStatePath;
         private readonly Func<long> bootTicksProvider;
+        private readonly Func<bool> isHdrActiveProvider;
         private FirmwareGateResult cachedGate;
         private readonly bool[] hasConfirmedPreserved = new bool[7];
         private readonly byte[] confirmedPreservedBits = new byte[7];
@@ -1601,6 +1602,18 @@ namespace XiaomiDimming
             Action<int> sleepOverride,
             string pwmHandoffStatePath,
             Func<long> bootTicksProvider)
+            : this(primer, allowedFingerprints, allowUnknownFirmware, sleepOverride, pwmHandoffStatePath, bootTicksProvider, null)
+        {
+        }
+
+        public DimmingEngine(
+            IBufferPrimer primer,
+            FirmwareFingerprint[] allowedFingerprints,
+            bool allowUnknownFirmware,
+            Action<int> sleepOverride,
+            string pwmHandoffStatePath,
+            Func<long> bootTicksProvider,
+            Func<bool> isHdrActiveProvider)
         {
             this.primer = primer ?? new AdaptiveProbeOrPrimeBufferPrimer();
             this.allowedFingerprints = allowedFingerprints ?? new FirmwareFingerprint[0];
@@ -1608,43 +1621,45 @@ namespace XiaomiDimming
             this.sleep = sleepOverride ?? new Action<int>(Thread.Sleep);
             this.pwmHandoffStatePath = pwmHandoffStatePath;
             this.bootTicksProvider = bootTicksProvider ?? new Func<long>(GetCurrentBootTimestampUtcTicks);
+            this.isHdrActiveProvider = isHdrActiveProvider;
             this.enteredLdFromPwmMode = LoadPwmHandoffState();
+        }
+
+        public static bool IsPwmHandoffFileActive(string path, Func<long> bootTicksProvider)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            try
+            {
+                if (!File.Exists(path)) return false;
+                string text = (File.ReadAllText(path) ?? "").Trim();
+                long storedBootTicks;
+                if (!long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out storedBootTicks))
+                {
+                    try { File.Delete(path); } catch { }
+                    return false;
+                }
+                long nowBoot = (bootTicksProvider ?? new Func<long>(GetCurrentBootTimestampUtcTicks))();
+                long diff = nowBoot - storedBootTicks;
+                if (diff < 0) diff = -diff;
+                if (diff > BootTimestampToleranceTicks)
+                {
+                    try { File.Delete(path); } catch { }
+                    return false;
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private bool LoadPwmHandoffState()
         {
             if (string.IsNullOrEmpty(pwmHandoffStatePath))
                 return enteredLdFromPwmMode;
-            try
-            {
-                if (!File.Exists(pwmHandoffStatePath))
-                {
-                    enteredLdFromPwmMode = false;
-                    return false;
-                }
-                string text = (File.ReadAllText(pwmHandoffStatePath) ?? "").Trim();
-                long storedBootTicks;
-                if (!long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out storedBootTicks))
-                {
-                    try { File.Delete(pwmHandoffStatePath); } catch { }
-                    enteredLdFromPwmMode = false;
-                    return false;
-                }
-                long diff = bootTicksProvider() - storedBootTicks;
-                if (diff < 0) diff = -diff;
-                if (diff > BootTimestampToleranceTicks)
-                {
-                    try { File.Delete(pwmHandoffStatePath); } catch { }
-                    enteredLdFromPwmMode = false;
-                    return false;
-                }
-                enteredLdFromPwmMode = true;
-                return true;
-            }
-            catch
-            {
-                return enteredLdFromPwmMode;
-            }
+            enteredLdFromPwmMode = IsPwmHandoffFileActive(pwmHandoffStatePath, bootTicksProvider);
+            return enteredLdFromPwmMode;
         }
 
         private void SavePwmHandoffState(bool entered)
@@ -2118,14 +2133,30 @@ namespace XiaomiDimming
                     }
                 }
 
-                if (!hasConfirmed42cPreserved && !deadline.Expired)
+                if (!deadline.Expired)
                 {
-                    byte raw42c, conf42c;
-                    if (TryReadRegBound(s, DdcCommandPolicy.REG_BL_MODE_GPIO, deadline, stats, out raw42c) &&
-                        TryReadRegConsensus(s, DdcCommandPolicy.REG_BL_MODE_GPIO, raw42c, deadline, stats, out conf42c))
+                    if (!hasConfirmed42cPreserved)
                     {
-                        hasConfirmed42cPreserved = true;
-                        confirmed42cPreservedBits = (byte)(conf42c & 0xFB);
+                        byte raw42c, conf42c;
+                        if (TryReadRegBound(s, DdcCommandPolicy.REG_BL_MODE_GPIO, deadline, stats, out raw42c) &&
+                            TryReadRegConsensus(s, DdcCommandPolicy.REG_BL_MODE_GPIO, raw42c, deadline, stats, out conf42c))
+                        {
+                            hasConfirmed42cPreserved = true;
+                            confirmed42cPreservedBits = (byte)(conf42c & 0xFB);
+                            snap = snap.WithBacklightInfo(conf42c, 0);
+                            if (snap.State == DimmingState.Off && (conf42c & 0x04) == 0 && LoadPwmHandoffState())
+                                SavePwmHandoffState(false);
+                        }
+                    }
+                    else if (LoadPwmHandoffState())
+                    {
+                        byte raw42c;
+                        if (TryReadRegBound(s, DdcCommandPolicy.REG_BL_MODE_GPIO, deadline, stats, out raw42c))
+                        {
+                            snap = snap.WithBacklightInfo(raw42c, 0);
+                            if (snap.State == DimmingState.Off && (raw42c & 0x04) == 0)
+                                SavePwmHandoffState(false);
+                        }
                     }
                 }
             }
@@ -2269,15 +2300,26 @@ namespace XiaomiDimming
 
                     if ((confirmed42c & 0x04) == 0)
                     {
-                        // VCP 0x10 read also acts as a free buffer prime (NotifyVcpPrimed)
-                        ushort maxBri, curBri;
-                        if (!TryReadVcp(s, 0x10, deadline, stats, out maxBri, out curBri))
-                            throw new DdcTimeoutException("Timed out reading VCP 0x10 brightness before enabling Local Dimming.");
+                        bool isHdrActive = isHdrActiveProvider != null && isHdrActiveProvider();
+                        byte target4b;
+                        if (isHdrActive)
+                        {
+                            // In HDR mode the panel locks backlight to 100% peak luminance (0xFF);
+                            // VCP 0x10 still reports the user's SDR OSD brightness and must never dim HDR.
+                            target4b = 0xFF;
+                        }
+                        else
+                        {
+                            // VCP 0x10 read also acts as a free buffer prime (NotifyVcpPrimed)
+                            ushort maxBri, curBri;
+                            if (!TryReadVcp(s, 0x10, deadline, stats, out maxBri, out curBri))
+                                throw new DdcTimeoutException("Timed out reading VCP 0x10 brightness before enabling Local Dimming.");
 
-                        int brightnessPct = (maxBri > 0 && maxBri != 100)
-                            ? (int)(((long)curBri * 100L + (maxBri / 2)) / maxBri)
-                            : (int)curBri;
-                        byte target4b = DdcCommandPolicy.ComputeLdGlobalStrength(brightnessPct);
+                            int brightnessPct = (maxBri > 0 && maxBri != 100)
+                                ? (int)(((long)curBri * 100L + (maxBri / 2)) / maxBri)
+                                : (int)curBri;
+                            target4b = DdcCommandPolicy.ComputeLdGlobalStrength(brightnessPct);
+                        }
 
                         byte pre4b;
                         if (!TryReadRegBound(s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, deadline, stats, out pre4b))
@@ -2292,19 +2334,31 @@ namespace XiaomiDimming
                 }
                 else if (LoadPwmHandoffState())
                 {
-                    // Already in LD-SPI mode from an earlier OSD-Off handoff: keep SC2E_4B synced if
-                    // the user changed OSD brightness between mode switches.
-                    ushort maxBri, curBri;
+                    // Already in LD-SPI mode from an earlier OSD-Off handoff: keep SC2E_4B at 0xFF in HDR,
+                    // or synced to VCP 0x10 in SDR if the user changed OSD brightness between mode switches.
+                    bool isHdrActive = isHdrActiveProvider != null && isHdrActiveProvider();
                     byte pre4b;
-                    if (TryReadVcp(s, 0x10, deadline, stats, out maxBri, out curBri) &&
-                        TryReadRegBound(s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, deadline, stats, out pre4b))
+                    if (isHdrActive)
                     {
-                        int brightnessPct = (maxBri > 0 && maxBri != 100)
-                            ? (int)(((long)curBri * 100L + (maxBri / 2)) / maxBri)
-                            : (int)curBri;
-                        byte target4b = DdcCommandPolicy.ComputeLdGlobalStrength(brightnessPct);
-                        preVals[7] = pre4b;
-                        tgtVals[7] = target4b;
+                        if (TryReadRegBound(s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, deadline, stats, out pre4b))
+                        {
+                            preVals[7] = pre4b;
+                            tgtVals[7] = 0xFF;
+                        }
+                    }
+                    else
+                    {
+                        ushort maxBri, curBri;
+                        if (TryReadVcp(s, 0x10, deadline, stats, out maxBri, out curBri) &&
+                            TryReadRegBound(s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, deadline, stats, out pre4b))
+                        {
+                            int brightnessPct = (maxBri > 0 && maxBri != 100)
+                                ? (int)(((long)curBri * 100L + (maxBri / 2)) / maxBri)
+                                : (int)curBri;
+                            byte target4b = DdcCommandPolicy.ComputeLdGlobalStrength(brightnessPct);
+                            preVals[7] = pre4b;
+                            tgtVals[7] = target4b;
+                        }
                     }
                 }
             }
@@ -2367,7 +2421,7 @@ namespace XiaomiDimming
                 {
                     new int[] { 5, 6 },           // Stage 1: Raise Floor to 0xF5 first (safe bright floor)
                     new int[] { 1, 0 },           // Stage 2: Disable Enable/Strength (no-op for High->Low)
-                    new int[] { 2, 3, 4, 8 }      // Stage 3: Zero Gain/Param2 + restore 0x042C bit 2 -> 0 while LD is OFF
+                    new int[] { 7, 2, 3, 4, 8 }   // Stage 3: Sync SC2E_4B (for High/Med->Low) + Gain/Param2 + restore 0x042C bit 2 -> 0
                 };
             }
             else if (floorLowering)
@@ -2778,7 +2832,9 @@ namespace XiaomiDimming
                 KnownFirmware.VerifiedProfiles,
                 allowUnknown,
                 null,
-                GetPwmHandoffStatePath()),
+                GetPwmHandoffStatePath(),
+                null,
+                WindowsHdrDetector.IsHdrActiveOnSupportedMonitor),
             true,
             Log);
 
@@ -2805,10 +2861,17 @@ namespace XiaomiDimming
             Manager.SetAllowUnknownFirmware(allow);
         }
 
+        public static bool HasActivePwmHandoff()
+        {
+            return DimmingEngine.IsPwmHandoffFileActive(GetPwmHandoffStatePath(), null);
+        }
+
         public static void InvalidateSession(string reason)
         {
+            // Clear pwm_handoff.flag only on real sleep/power resets where the monitor MCU reloads OSD state.
+            // Keep it across DisplaySettingsChanged (HDR <-> SDR) because Xiaomi/Redmi firmware leaves
+            // RIU 0x042C bit 2 stuck at 1 (LD-SPI) when exiting HDR with OSD LD = Off.
             if (string.Equals(reason, "PowerModes.Resume", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(reason, "DisplaySettingsChanged", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(reason, "DisplayPoweredOn", StringComparison.OrdinalIgnoreCase))
             {
                 ClearPwmHandoffStateFile();

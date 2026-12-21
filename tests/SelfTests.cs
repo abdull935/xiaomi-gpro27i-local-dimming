@@ -1408,6 +1408,8 @@ namespace XiaomiDimming
                 "DISPLAYCONFIG_TARGET_DEVICE_NAME size must be 420, got " + Marshal.SizeOf(typeof(WindowsHdrDetector.DISPLAYCONFIG_TARGET_DEVICE_NAME)));
             Assert(Marshal.SizeOf(typeof(WindowsHdrDetector.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO)) == 32,
                 "DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO size must be 32, got " + Marshal.SizeOf(typeof(WindowsHdrDetector.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO)));
+            Assert(Marshal.SizeOf(typeof(WindowsHdrDetector.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2)) == 36,
+                "DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 size must be 36, got " + Marshal.SizeOf(typeof(WindowsHdrDetector.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2)));
 
             // B. Supported monitor EDID matching (XMI27B2 & XMIB015)
             Assert(WindowsHdrDetector.IsSupportedMonitorEdid(0xA961, 0x27B2), "Must match XMI27B2 (LE)");
@@ -1440,9 +1442,102 @@ namespace XiaomiDimming
             }
         }
 
+        // =====================================================================
+        // Test 28: Win11 ACM vs HDR Classification & OSD-Off HDR<->SDR Backlight Recovery
+        // =====================================================================
+        private static void TestWin11AcmAndHdrSdrOsdOffRecovery()
+        {
+            // A. Win11 24H2+ GET_ADVANCED_COLOR_INFO_2 classification: ACM (WCG=1) MUST NEVER be treated as HDR!
+            bool isAcm;
+            Assert(!WindowsHdrDetector.ClassifyColorInfo2IsHdr(WindowsHdrDetector.DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR, out isAcm) && !isAcm,
+                "ColorInfo2 SDR(0) must be SDR, not ACM/HDR");
+            Assert(!WindowsHdrDetector.ClassifyColorInfo2IsHdr(WindowsHdrDetector.DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG, out isAcm) && isAcm,
+                "ColorInfo2 WCG/ACM(1) must be SDR (ACM), NEVER HDR");
+            Assert(WindowsHdrDetector.ClassifyColorInfo2IsHdr(WindowsHdrDetector.DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR, out isAcm) && !isAcm,
+                "ColorInfo2 HDR(2) must be HDR");
+
+            // B. Legacy Win10/pre-24H2 fallback: advancedColorEnabled + wideColorEnforced (0x06) must be SDR (ACM), not HDR
+            Assert(!WindowsHdrDetector.ClassifyLegacyColorInfoIsHdr(0x00u, out isAcm) && !isAcm, "Legacy 0x00 must be SDR");
+            Assert(!WindowsHdrDetector.ClassifyLegacyColorInfoIsHdr(0x06u, out isAcm) && isAcm, "Legacy 0x06 (ACM) must be SDR (ACM), NEVER HDR");
+            Assert(WindowsHdrDetector.ClassifyLegacyColorInfoIsHdr(0x02u, out isAcm) && !isAcm, "Legacy 0x02 must be HDR");
+
+            // C. OSD-Off -> HDR (Enforce High @ 100%) -> SDR (firmware resets SC2E=Off, leaves 0x042C=0xF5 & SC2E_4B=0xFF stuck!)
+            string tmpFlag = Path.Combine(Path.GetTempPath(), "XiaomiHdrSdrRecovery_" + Guid.NewGuid().ToString("N") + ".flag");
+            try
+            {
+                // C. OSD-Off (SDR brightness=20%) -> HDR (VCP 0x10 STILL reports 20% on Xiaomi firmware!) ->
+                //    SetMode(High) MUST write SC2E_4B=0xFF (100% HDR), NEVER 0x2E (20%)!
+                bool simulatedHdr = true;
+                var fake = new FakeMonitor(2801) { VcpBrightness = 20 }; // Real hardware: VCP 0x10 still reports SDR 20% in HDR!
+                fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] = 0xF1;     // OSD-Off (Global-PWM, bit2=0)
+                fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] = 0x2E;  // Stale 20% from earlier SDR
+
+                var eng = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep, tmpFlag, null, () => simulatedHdr);
+                var sHdrHigh = eng.SetMode(fake, DimmingState.High, new Deadline(3000), new OpStats());
+                Assert(sHdrHigh.State == DimmingState.High, "HDR SetMode(High) failed");
+                Assert(fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF5, "HDR High from OSD-Off must set 0x042C=0xF5");
+                Assert(fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] == 0xFF,
+                    string.Format("HDR High with SDR VCP=20%% MUST set SC2E_4B=0xFF (100%% HDR), got 0x{0:X2}", fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH]));
+                Assert(DimmingEngine.IsPwmHandoffFileActive(tmpFlag, null), "pwm_handoff.flag must be active");
+
+                // Simulate HDR -> SDR transition: firmware resets SC2E to Off,
+                // BUT leaves RIU 0x042C=0xF5 (bit2=1) and SC2E_4B=0xFF (100% blinding brightness) stuck!
+                simulatedHdr = false;
+                fake.VcpBrightness = 20;
+                fake.Regs[DdcCommandPolicy.REG_STRENGTH] = 0x00;
+                fake.Regs[DdcCommandPolicy.REG_ENABLE]   = 0x00;
+                fake.Regs[DdcCommandPolicy.REG_GAIN_LO]  = 0x03;
+                fake.Regs[DdcCommandPolicy.REG_PARAM2]   = 0x80;
+                fake.Regs[DdcCommandPolicy.REG_FLOOR1]   = 0xF5;
+                fake.Regs[DdcCommandPolicy.REG_FLOOR2]   = 0xF5;
+                // (fake.Regs[REG_BL_MODE_GPIO] remains 0xF5, fake.Regs[REG_GLOBAL_STRENGTH] remains 0xFF)
+
+                // Session invalidated on DisplaySettingsChanged (flag MUST remain alive!)
+                eng.InvalidateGate();
+                Assert(DimmingEngine.IsPwmHandoffFileActive(tmpFlag, null), "pwm_handoff.flag must survive DisplaySettingsChanged");
+
+                // WarmStatus MUST report State=Off WITH HasBacklightInfo=true & BlModeGpio=0xF5 (bit2=1 stuck!)
+                var warm = eng.WarmStatus(fake, new Deadline(3000), new OpStats());
+                Assert(warm.State == DimmingState.Off && warm.HasBacklightInfo && (warm.BlModeGpio & 0x04) != 0,
+                    "WarmStatus must expose stuck RIU 0x042C bit 2 = 1 after HDR -> SDR");
+
+                // One-shot SetMode(Off) restores RIU 0x042C=0xF1 (Global-PWM @ OSD 20%) and clears pwm_handoff.flag!
+                var sSdrOff = eng.SetMode(fake, DimmingState.Off, new Deadline(3000), new OpStats());
+                Assert(sSdrOff.State == DimmingState.Off, "SDR recovery SetMode(Off) failed");
+                Assert(fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] == 0xF1,
+                    string.Format("SDR recovery MUST restore RIU 0x042C=0xF1, got 0x{0:X2}", fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO]));
+                Assert(!DimmingEngine.IsPwmHandoffFileActive(tmpFlag, null), "pwm_handoff.flag must be cleared after restoring Global-PWM");
+
+                // D. Reverse direction: OSD-Off -> SDR High @ 20% (SC2E_4B=0x2E) -> HDR (VCP still 20%!) -> SetMode(High) MUST re-sync SC2E_4B=0xFF!
+                simulatedHdr = false;
+                fake.VcpBrightness = 20;
+                eng.SetMode(fake, DimmingState.High, new Deadline(3000), new OpStats());
+                Assert(fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] == 0x2E, "SDR High @ 20% must set SC2E_4B=0x2E");
+
+                simulatedHdr = true; // Entered HDR while VCP 0x10 still reports 20%!
+                eng.InvalidateGate();
+                eng.SetMode(fake, DimmingState.High, new Deadline(3000), new OpStats());
+                Assert(fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] == 0xFF,
+                    string.Format("HDR High after SDR 20%% (with VCP still 20%%) must re-sync SC2E_4B=0xFF, got 0x{0:X2}", fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH]));
+
+                // E. Floor-raising transition (High -> Low) in SDR MUST re-sync SC2E_4B from 0xFF down to 0x2E (20%)!
+                simulatedHdr = false;
+                fake.VcpBrightness = 20;
+                eng.InvalidateGate();
+                var sLow = eng.SetMode(fake, DimmingState.Low, new Deadline(3000), new OpStats());
+                Assert(sLow.State == DimmingState.Low, "HDR High -> SDR Low failed");
+                Assert(fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] == 0x2E,
+                    string.Format("Floor-raising High->Low MUST re-sync SC2E_4B=0x2E for 20%%, got 0x{0:X2}", fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH]));
+            }
+            finally
+            {
+                try { if (File.Exists(tmpFlag)) File.Delete(tmpFlag); } catch { }
+            }
+        }
+
         private static int Main()
         {
-            Console.WriteLine("=== Xiaomi G Pro 27i SelfTests (v1.3.0 — AMD + NVIDIA + Intel IGCL + SDR/HDR) ===");
+            Console.WriteLine("=== Xiaomi G Pro 27i SelfTests (v1.3.1 — AMD + NVIDIA + Intel IGCL + ACM/HDR) ===");
             RunTest("1. Verified Wire Frame & Checksum Vectors (§1.1)", TestFrameVectors);
             RunTest("2. DdcCommandPolicy Allowlist & Write Mask Enforcement (§1.2/1.3)", TestCommandPolicy);
             RunTest("3. H1 Regression: Old Unbound Fails vs 100k Bound Reads = 0 Stale (§3.1)", TestH1Regression);
@@ -1470,6 +1565,7 @@ namespace XiaomiDimming
             RunTest("25. Boot-Scoped pwm_handoff.flag Expiry, Drift Tolerance & Intel Admin ShortReason", TestBootScopedPwmHandoffAndIntelAdminReason);
             RunTest("26. Intel Elevated Startup Scheduled Task XML Generation & Round-Trip", TestStartupTaskXmlGeneration);
             RunTest("27. Windows HDR Detector Win32 ABI Layouts & Separate SDR/HDR Enforce Memory", TestHdrDetectorAbiAndSeparateEnforceMemory);
+            RunTest("28. Win11 ACM vs HDR Classification & OSD-Off HDR<->SDR Backlight Recovery", TestWin11AcmAndHdrSdrOsdOffRecovery);
 
             Console.WriteLine("------------------------------------------------------------");
             Console.WriteLine("Result: {0} passed, {1} failed", passed, failed);

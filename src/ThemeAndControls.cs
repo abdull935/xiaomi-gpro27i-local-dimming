@@ -295,17 +295,15 @@ namespace XiaomiDimming
         [DllImport("user32.dll")]
         private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
 
-        [DllImport("user32.dll")]
-        private static extern uint GetDpiForWindow(IntPtr hwnd);
-
         [DllImport("shcore.dll")]
         private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
         /// <summary>
-        /// Computes an ideal UI font size and layout scale factor for the screen under the cursor:
-        /// keeps 1080p/1440p at crisp 9.0pt, and automatically scales cleanly on 4K / mixed-DPI monitors.
+        /// Computes an exact pixel font size and layout scale factor for the monitor under the cursor.
+        /// Using GraphicsUnit.Pixel makes the menu 100% immune to WinForms' stale startup-DPI bug when
+        /// unplugging a high-DPI 4K primary display and falling back to a 100% 1080p/1440p monitor.
         /// </summary>
-        public static void GetMenuMetricsForPoint(Point screenPt, IntPtr menuHwnd, out float fontPt, out float uiScale)
+        public static void GetMenuMetricsForPoint(Point screenPt, IntPtr menuHwnd, out float fontPx, out float uiScale)
         {
             float monitorDpi = 96.0f;
             try
@@ -321,35 +319,23 @@ namespace XiaomiDimming
             }
             catch { }
 
-            float windowDpi = 96.0f;
-            if (menuHwnd != IntPtr.Zero)
-            {
-                try
-                {
-                    uint wd = GetDpiForWindow(menuHwnd);
-                    if (wd >= 96) windowDpi = wd;
-                }
-                catch { }
-            }
-
-            float dpiRatio = monitorDpi / windowDpi;
             float monitorScale = monitorDpi / 96.0f;
 
             Screen scr = Screen.FromPoint(screenPt);
             int logicalW = scr != null ? scr.Bounds.Width : 1920;
             int physicalW = (int)Math.Round(logicalW * monitorScale);
 
-            // On 1080p/1440p: keep crisp 9.0pt. On 4K (>=3200px physical): boost readability from viewing distance.
+            // On 1080p/1440p: keep exact crisp 12.0px (= 9.0pt @ 96 DPI). On 4K (>=3200px physical): mild boost.
             float uhdBoost = 1.0f;
             if (physicalW >= 3200)
             {
                 uhdBoost = (monitorScale < 1.4f) ? 1.25f : 1.12f;
             }
 
-            fontPt = 9.0f * dpiRatio * uhdBoost;
-            if (fontPt < 9.0f) fontPt = 9.0f;
-            if (fontPt > 18.0f) fontPt = 18.0f;
-            uiScale = fontPt / 9.0f;
+            uiScale = monitorScale * uhdBoost;
+            if (uiScale < 1.0f) uiScale = 1.0f;
+            if (uiScale > 2.5f) uiScale = 2.5f;
+            fontPx = 12.0f * uiScale;
         }
     }
 

@@ -214,6 +214,93 @@ class GuiHeadlessTests(unittest.TestCase):
             self.assertIn("xiaomi_dimming/icons.py", gui_names)
             self.assertIn("xiaomi_dimming/protocol.py", gui_names)
 
+    def test_07_enforce_chosen_mode_wake_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.txt"
+            autostart = AutostartManager(Path(tmp) / "autostart")
+            fake = FakeMonitor(seed=777)
+            fake.set_mode_registers_directly(DimmingState.HIGH)
+            mgr = SessionManager(
+                session_factory=lambda: fake,
+                engine_factory=lambda allow: DimmingEngine(
+                    primer=AdaptiveProbeOrPrimeBufferPrimer(),
+                    allowed_fingerprints=KnownFirmware.VERIFIED_PROFILES,
+                    allow_unknown_firmware=allow,
+                    sleep_override=_no_sleep,
+                ),
+                use_cross_process_lock=False,
+            )
+            ctrl = TrayController(
+                manager=mgr,
+                settings=CliSettings(),
+                autostart=autostart,
+                backend_name="headless-enforce-test",
+                settings_path=cfg_path,
+            )
+            try:
+                # 1. Turn LD Off and enable Enforce Chosen Mode (persisted to config.txt)
+                ctrl.request_set_mode(DimmingState.OFF)
+                self.assertTrue(ctrl.wait_idle(5.0))
+                self.assertEqual(fake.get_exact_hardware_state(), DimmingState.OFF)
+                self.assertTrue(ctrl.set_enforce_mode(True))
+
+                reloaded = CliSettings.load(cfg_path)
+                self.assertTrue(reloaded.enforce_mode)
+                self.assertEqual(reloaded.desired_mode, DimmingState.OFF)
+
+                # 2. Simulate monitor waking from DPMS/sleep and reverting back to OSD High
+                fake.set_mode_registers_directly(DimmingState.HIGH)
+                self.assertEqual(fake.get_exact_hardware_state(), DimmingState.HIGH)
+
+                self.assertTrue(ctrl.request_enforce_refresh("ScreenSaverWake", delay_sec=0.0))
+                self.assertTrue(ctrl.wait_idle(5.0))
+                self.assertEqual(fake.get_exact_hardware_state(), DimmingState.OFF)
+                self.assertEqual(ctrl.get_ui_state().current_mode, DimmingState.OFF)
+
+                # 3. With Enforce Mode OFF, wake refresh is a complete no-op (0 writes)
+                self.assertFalse(ctrl.set_enforce_mode(False))
+                fake.set_mode_registers_directly(DimmingState.HIGH)
+                writes_before = fake.reg_write_attempts
+                self.assertFalse(ctrl.request_enforce_refresh("ScreenSaverWake", delay_sec=0.0))
+                self.assertEqual(fake.reg_write_attempts, writes_before)
+                self.assertEqual(fake.get_exact_hardware_state(), DimmingState.HIGH)
+            finally:
+                ctrl.shutdown()
+
+    def test_08_hotkey_toggle_spam_never_backlogs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeMonitor(seed=888)
+            mgr = SessionManager(
+                session_factory=lambda: fake,
+                engine_factory=lambda allow: DimmingEngine(
+                    primer=AdaptiveProbeOrPrimeBufferPrimer(),
+                    allowed_fingerprints=KnownFirmware.VERIFIED_PROFILES,
+                    allow_unknown_firmware=allow,
+                    sleep_override=_no_sleep,
+                ),
+                use_cross_process_lock=False,
+            )
+            ctrl = TrayController(
+                manager=mgr,
+                settings=CliSettings(),
+                autostart=AutostartManager(Path(tmp) / "autostart"),
+                backend_name="headless-spam-test",
+                settings_path=Path(tmp) / "config.txt",
+            )
+            try:
+                # Spam 30 toggles immediately — only 1 must be accepted, zero backlog!
+                accepted = sum(1 for _ in range(30) if ctrl.request_toggle_debounced())
+                self.assertEqual(accepted, 1)
+                self.assertTrue(ctrl.wait_idle(5.0))
+                self.assertEqual(fake.get_exact_hardware_state(), DimmingState.HIGH)
+
+                # Once idle, another toggle works cleanly
+                self.assertTrue(ctrl.request_toggle())
+                self.assertTrue(ctrl.wait_idle(5.0))
+                self.assertEqual(fake.get_exact_hardware_state(), DimmingState.OFF)
+            finally:
+                ctrl.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

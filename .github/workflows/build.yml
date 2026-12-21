@@ -115,12 +115,21 @@ jobs:
           name: XiaomiDimming-linux
           path: release
 
-      - name: Generate unified SHA256SUMS.txt
+      - name: Generate unified SHA256SUMS.txt & release body
         run: |
           chmod +x release/xiaomi-dimming-linux release/xiaomi-dimming-linux-gui
           cd release
           sha256sum XiaomiDimming.exe xiaomi-dimming-linux xiaomi-dimming-linux-gui | awk '{print toupper($1) "  " $2}' > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          {
+            echo "> [!TIP]"
+            echo "> **Recommended Setup:** Due to a limitation in the monitor's firmware (brightness controls don't update live while Local Dimming is forced on from OSD-Off), leave **Local Dimming = High** in your monitor's OSD, control it from this app, and turn **Settings ▸ Enforce Chosen Mode** on. That way SDR and HDR switch automatically and monitor brightness works live at all times."
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > RELEASE_BODY.md
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -139,4 +148,5 @@ jobs:
             release/xiaomi-dimming-linux
             release/xiaomi-dimming-linux-gui
             release/SHA256SUMS.txt
+          body_path: release/RELEASE_BODY.md
           generate_release_notes: true
