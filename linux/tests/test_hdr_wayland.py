@@ -493,14 +493,28 @@ class WaylandHdrAndEnforceTests(unittest.TestCase):
             + build_wl_message(img_id, WP_IMG_DESC_EVT_READY)
         )
         info_id = next(iter(parser._img_infos.keys()))
-        # Send explicit SDR tf_named=9 (srgb) with 600 nit max / 200 nit ref -> MUST stay SDR (False)!
+        # SDR output: tf_named=2 (gamma22) with max_lum == ref_lum (203/203) -> MUST be SDR (False).
         parser.feed(
-            build_wl_message(info_id, WP_IMG_INFO_EVT_TF_NAMED, struct.pack("<I", 9))
-            + build_wl_message(info_id, WP_IMG_INFO_EVT_LUMINANCES, struct.pack("<III", 0, 600, 200))
+            build_wl_message(info_id, WP_IMG_INFO_EVT_TF_NAMED, struct.pack("<I", 2))
+            + build_wl_message(info_id, WP_IMG_INFO_EVT_LUMINANCES, struct.pack("<III", 0, 203, 203))
             + build_wl_message(info_id, WP_IMG_INFO_EVT_DONE)
         )
         self.assertEqual(parser.current_is_hdr, False)
         self.assertEqual(events[-1], (False, "DP-1"))
+
+        # KDE Plasma 6.3+ HDR output: tf_named=2 (gamma22) with extended HDR headroom (1000/203) -> MUST be HDR (True)!
+        cm_out_id = next(iter(parser._cm_outs.keys()))
+        parser.feed(build_wl_message(cm_out_id, 0))  # image_description_changed
+        img_id2 = next(iter(parser._img_descs.keys()))
+        parser.feed(build_wl_message(img_id2, WP_IMG_DESC_EVT_READY))
+        info_id2 = next(iter(parser._img_infos.keys()))
+        parser.feed(
+            build_wl_message(info_id2, WP_IMG_INFO_EVT_TF_NAMED, struct.pack("<I", 2))
+            + build_wl_message(info_id2, WP_IMG_INFO_EVT_LUMINANCES, struct.pack("<III", 0, 1000, 203))
+            + build_wl_message(info_id2, WP_IMG_INFO_EVT_DONE)
+        )
+        self.assertEqual(parser.current_is_hdr, True)
+        self.assertEqual(events[-1], (True, "DP-1"))
 
         # 3. Default desired_mode_hdr is UNKNOWN; entering HDR with enforce_mode=True + pwm_handoff
         #    resyncs SC2E_4B=0xFF without mutating desired_mode_hdr (#26) + X11 defaults is_hdr=False

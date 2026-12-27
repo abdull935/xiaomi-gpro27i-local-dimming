@@ -64,6 +64,7 @@ WP_IMG_INFO_EVT_LUMINANCES = 6
 # wp_color_manager_v1 transfer_function enum values indicating HDR
 WP_HDR_TRANSFER_FUNCTIONS = frozenset((
     5,   # ext_linear (scRGB / HDR linear)
+    10,  # ext_srgb (extended-range scRGB / HDR)
     11,  # st2084_pq (HDR10 PQ)
     13,  # hlg (Hybrid Log-Gamma)
 ))
@@ -447,16 +448,14 @@ class WaylandWireParser:
                 self._img_descs.pop(pending.img_desc_id, None)
                 self._queue(pending.img_desc_id, WP_IMG_DESC_OP_DESTROY)
 
-                # Only classify explicit HDR transfer functions (st2084_pq/hlg/ext_linear) as HDR;
-                # never let luminance headroom misclassify explicit SDR curves (srgb/gamma22) as HDR (#24).
-                if pending.tf_named is not None:
-                    is_hdr = pending.tf_named in WP_HDR_TRANSFER_FUNCTIONS
-                else:
-                    is_hdr = (
-                        pending.max_lum > 0
-                        and pending.ref_lum > 0
-                        and pending.max_lum > int(pending.ref_lum * 1.15)
-                    )
+                # In Wayland color-management-v1, KWin (Plasma 6.3+) describes HDR outputs using
+                # either an HDR transfer function (st2084_pq/hlg/ext_linear/ext_srgb) OR its
+                # desktop blending curve (gamma22/srgb) with extended HDR luminance headroom
+                # (max_lum > ref_lum, whereas SDR outputs report max_lum == ref_lum).
+                is_hdr = (
+                    (pending.tf_named in WP_HDR_TRANSFER_FUNCTIONS)
+                    or (pending.max_lum > 0 and pending.ref_lum > 0 and pending.max_lum > int(pending.ref_lum * 1.15))
+                )
                 out = self._wl_outputs.get(pending.out_id)
                 if out is not None:
                     self._update_output_hdr(out, is_hdr)
