@@ -191,6 +191,7 @@ namespace XiaomiDimming
         private readonly ToolStripMenuItem medItem;
         private readonly ToolStripMenuItem lowItem;
         private readonly ToolStripMenuItem offItem;
+        private readonly ToolStripMenuItem targetParent;
         private readonly ToolStripMenuItem hotkeyParent;
         private readonly ToolStripMenuItem leftClickParent;
         private readonly ToolStripMenuItem targetHighItem;
@@ -347,9 +348,11 @@ namespace XiaomiDimming
             lowItem  = MakeRadioItem("Low",    menuFont, (s, e) => TriggerSetMode(DimmingState.Low));
             offItem  = MakeRadioItem("Off",    menuFont, (s, e) => TriggerSetMode(DimmingState.Off));
 
+            targetParent   = MakeMenuItem("Toggle Target", menuFont, true, null);
             targetHighItem = MakeRadioItem("Toggle Target: High",   menuFont, (s, e) => SetToggleTarget(DimmingState.High));
             targetMedItem  = MakeRadioItem("Toggle Target: Medium", menuFont, (s, e) => SetToggleTarget(DimmingState.Medium));
             targetLowItem  = MakeRadioItem("Toggle Target: Low",    menuFont, (s, e) => SetToggleTarget(DimmingState.Low));
+            targetParent.DropDownItems.AddRange(new ToolStripItem[] { targetHighItem, targetMedItem, targetLowItem });
 
             leftClickParent = MakeMenuItem("Left-Click Action", menuFont, true, null);
             leftClickToggleItem = MakeRadioItem("Toggle Local Dimming", menuFont, (s, e) => SetLeftClickAction(LeftClickAction.Toggle));
@@ -402,10 +405,7 @@ namespace XiaomiDimming
 
             var settingsParent = MakeMenuItem("Settings", menuFont, true, null);
             settingsParent.Tag = "settings";
-            settingsParent.DropDownItems.Add(targetHighItem);
-            settingsParent.DropDownItems.Add(targetMedItem);
-            settingsParent.DropDownItems.Add(targetLowItem);
-            settingsParent.DropDownItems.Add(MakeMenuSeparator());
+            settingsParent.DropDownItems.Add(targetParent);
             settingsParent.DropDownItems.Add(hotkeyParent);
             settingsParent.DropDownItems.Add(leftClickParent);
             settingsParent.DropDownItems.Add(MakeMenuSeparator());
