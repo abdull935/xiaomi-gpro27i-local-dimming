@@ -251,6 +251,57 @@ def attach_dbus_wake_monitor(controller: TrayController) -> Callable[[], None]:
     return _cleanup
 
 
+def start_background_dbus_wake_monitor(controller: TrayController) -> Callable[[], None]:
+    """Runs attach_dbus_wake_monitor() inside a dedicated daemon GLib.MainLoop thread
+    so non-GLib frontends (Qt, Tkinter) receive D-Bus sleep/wake/unlock signals at 0.0% idle CPU (#27).
+    """
+    try:
+        from gi.repository import GLib
+    except Exception:
+        return lambda: None
+
+    ctx = GLib.MainContext.new()
+    loop = GLib.MainLoop.new(ctx, False)
+    cleanup_box: List[Callable[[], None]] = []
+    ready = threading.Event()
+
+    def _run() -> None:
+        ctx.push_thread_default()
+        try:
+            cleanup_box.append(attach_dbus_wake_monitor(controller))
+            ready.set()
+            loop.run()
+        except Exception:
+            ready.set()
+        finally:
+            for fn in cleanup_box:
+                try:
+                    fn()
+                except Exception:
+                    pass
+            cleanup_box.clear()
+            try:
+                ctx.pop_thread_default()
+            except Exception:
+                pass
+
+    thread = threading.Thread(target=_run, name="xiaomi-dbus-wake", daemon=True)
+    thread.start()
+    ready.wait(timeout=1.0)
+
+    def _stop() -> None:
+        try:
+            ctx.invoke_full(GLib.PRIORITY_DEFAULT, lambda: (loop.quit(), False)[1])
+        except Exception:
+            try:
+                loop.quit()
+            except Exception:
+                pass
+        thread.join(timeout=1.0)
+
+    return _stop
+
+
 _CTRL_BUS_NAME = "org.xiaomi.Dimming"
 _CTRL_OBJ_PATH = "/org/xiaomi/Dimming"
 _CTRL_XML = """
@@ -266,16 +317,25 @@ _CTRL_XML = """
 """
 
 
+def _spawn_and_reap(cmd: List[str]) -> None:
+    """Launches a fire-and-forget dialog helper and reaps it on a daemon thread (0 zombies, #29)."""
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        threading.Thread(target=proc.wait, name="xiaomi-reap", daemon=True).start()
+    except OSError:
+        pass
+
+
 def _show_native_info_dialog(title: str, body: str) -> None:
     """Shows an info popup via kdialog / zenity / notify-send without loading GTK3 in-process."""
     if shutil.which("kdialog"):
-        subprocess.Popen(["kdialog", "--title", title, "--msgbox", body])
+        _spawn_and_reap(["kdialog", "--title", title, "--msgbox", body])
         return
     if shutil.which("zenity"):
-        subprocess.Popen(["zenity", "--info", "--title", title, "--text", body, "--no-markup"])
+        _spawn_and_reap(["zenity", "--info", "--title", title, "--text", body, "--no-markup"])
         return
     if shutil.which("notify-send"):
-        subprocess.Popen(["notify-send", title, body[:240]])
+        _spawn_and_reap(["notify-send", title, body[:240]])
 
 
 def run_sni_dbus_backend(
@@ -549,12 +609,15 @@ def run_sni_dbus_backend(
             accepted = False
             if not exiting[0]:
                 if cmd_l == "toggle":
+                    override_target: Optional[DimmingState] = None
                     if tgt_l in ("high", "medium", "med", "low"):
-                        m = DimmingState.MEDIUM if tgt_l in ("medium", "med") else (
-                            DimmingState.LOW if tgt_l == "low" else DimmingState.HIGH
+                        override_target = (
+                            DimmingState.MEDIUM if tgt_l in ("medium", "med") else (
+                                DimmingState.LOW if tgt_l == "low" else DimmingState.HIGH
+                            )
                         )
-                        controller.set_toggle_target(m)
-                    controller.request_toggle_debounced()
+                    # Pass one-shot target override without overwriting user's saved config.txt (#25/#35).
+                    controller.request_toggle_debounced(target_override=override_target)
                     # Always report handled=True so CLI does not fall back to direct I2C when spam is dropped
                     accepted = True
                 elif cmd_l in ("high", "on"):

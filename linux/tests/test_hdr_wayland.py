@@ -426,6 +426,166 @@ class WaylandHdrAndEnforceTests(unittest.TestCase):
             finally:
                 ctrl.shutdown()
 
+    def test_07_stage3_wayland_hdr_and_lifecycle_fixes(self) -> None:
+        from unittest import mock
+        from xiaomi_dimming.backend import PwmHandoffStateStore
+        from xiaomi_dimming.gui_core import _quote_desktop_exec_arg
+        from xiaomi_dimming.protocol import DdcTimeoutException
+        from xiaomi_dimming.wayland_hdr import (
+            WL_DISPLAY_ID,
+            WL_OUTPUT_EVT_DESCRIPTION,
+            WL_OUTPUT_EVT_DONE,
+            WL_OUTPUT_EVT_NAME,
+            WL_REGISTRY_EVT_GLOBAL,
+            WL_REGISTRY_ID,
+            WP_IMG_DESC_EVT_READY,
+            WP_IMG_INFO_EVT_DONE,
+            WP_IMG_INFO_EVT_LUMINANCES,
+            WP_IMG_INFO_EVT_TF_NAMED,
+            _OutputState,
+            build_wl_message,
+            is_xiaomi_output,
+            pack_wl_string,
+        )
+
+        # 1. NVIDIA "DisplayPort (~EDID) (/dev/i2c-7)" must match Wayland "DP-1" Xiaomi output (#24)
+        xiaomi_dp = _OutputState(global_name=1, name="DP-1", make="Xiaomi", model="G Pro 27i")
+        laptop_edp = _OutputState(global_name=2, name="eDP-1", make="BOE", model="Laptop Panel")
+        self.assertTrue(is_xiaomi_output(xiaomi_dp, "DisplayPort (~EDID) (/dev/i2c-7)"))
+        self.assertFalse(is_xiaomi_output(laptop_edp, "DisplayPort (~EDID) (/dev/i2c-7)"))
+        self.assertTrue(is_xiaomi_output(xiaomi_dp, "DP-1 (/dev/i2c-7)"))
+        self.assertFalse(is_xiaomi_output(xiaomi_dp, "HDMI-A-1 (/dev/i2c-7)"))
+
+        # 2. Explicit SDR tf_named (gamma22=1 / srgb=9) with high luminance must NOT false-trigger HDR,
+        #    AND kde_output_device_v2 announced BEFORE wp_color_manager_v1 must NOT dual-bind (#24)
+        events: List[tuple] = []
+        parser = WaylandWireParser(
+            target_connector="DP-1",
+            on_hdr_changed=lambda is_hdr, out_name: events.append((is_hdr, out_name)),
+        )
+        parser.start_handshake()
+        sync_id = parser._init_sync_id
+        assert sync_id is not None
+
+        def _reg(gname: int, iface: str, ver: int) -> bytes:
+            return build_wl_message(
+                WL_REGISTRY_ID, WL_REGISTRY_EVT_GLOBAL,
+                struct.pack("<I", gname) + pack_wl_string(iface) + struct.pack("<I", ver),
+            )
+
+        # Announce kde_output_device_v2 FIRST, then wl_output, then wp_color_manager_v1, then sync done
+        wire = (
+            _reg(10, "kde_output_device_v2", 26)
+            + _reg(11, "wl_output", 4)
+            + _reg(12, "wp_color_manager_v1", 1)
+            + build_wl_message(sync_id, 0, struct.pack("<I", 0))
+        )
+        parser.feed(wire)
+        self.assertEqual(parser.active_protocol, "wp_color_manager_v1")
+        self.assertEqual(len(parser._kde_outputs), 0, "Must not dual-bind kde_output_device_v2")
+
+        out_id = next(iter(parser._wl_outputs.keys()))
+        img_id = next(iter(parser._img_descs.keys()))
+        parser.feed(
+            build_wl_message(out_id, WL_OUTPUT_EVT_NAME, pack_wl_string("DP-1"))
+            + build_wl_message(out_id, WL_OUTPUT_EVT_DESCRIPTION, pack_wl_string("Xiaomi G Pro 27i"))
+            + build_wl_message(out_id, WL_OUTPUT_EVT_DONE)
+            + build_wl_message(img_id, WP_IMG_DESC_EVT_READY)
+        )
+        info_id = next(iter(parser._img_infos.keys()))
+        # Send explicit SDR tf_named=9 (srgb) with 600 nit max / 200 nit ref -> MUST stay SDR (False)!
+        parser.feed(
+            build_wl_message(info_id, WP_IMG_INFO_EVT_TF_NAMED, struct.pack("<I", 9))
+            + build_wl_message(info_id, WP_IMG_INFO_EVT_LUMINANCES, struct.pack("<III", 0, 600, 200))
+            + build_wl_message(info_id, WP_IMG_INFO_EVT_DONE)
+        )
+        self.assertEqual(parser.current_is_hdr, False)
+        self.assertEqual(events[-1], (False, "DP-1"))
+
+        # 3. Default desired_mode_hdr is UNKNOWN; entering HDR with enforce_mode=True + pwm_handoff
+        #    resyncs SC2E_4B=0xFF without mutating desired_mode_hdr (#26) + X11 defaults is_hdr=False
+        self.assertEqual(CliSettings().desired_mode_hdr, DimmingState.UNKNOWN)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.txt"
+            state_path = Path(tmp) / "state.json"
+            store = PwmHandoffStateStore(state_path)
+            fake = FakeMonitor(4701)
+            fake.vcp_brightness = 20
+            fake.regs[DdcCommandPolicy.REG_BL_MODE_GPIO] = 0xF1  # OSD-Off
+
+            def _make_eng(allow: bool) -> DimmingEngine:
+                return DimmingEngine(
+                    AdaptiveProbeOrPrimeBufferPrimer(),
+                    KnownFirmware.VERIFIED_PROFILES,
+                    allow,
+                    _no_sleep,
+                    pwm_state_store=store,
+                )
+
+            mgr = SessionManager(
+                lambda: fake, _make_eng, use_cross_process_lock=False, pwm_state_store=store
+            )
+            env_x11 = {k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}
+            with mock.patch.dict(os.environ, env_x11, clear=True):
+                ctrl = TrayController(
+                    manager=mgr,
+                    settings=CliSettings(enforce_mode=True, desired_mode_sdr=DimmingState.HIGH),
+                    autostart=AutostartManager(Path(tmp) / "autostart"),
+                    backend_name="TestStage3",
+                    settings_path=cfg_path,
+                )
+            try:
+                self.assertIs(ctrl.is_hdr, False, "X11 (no WAYLAND_DISPLAY) must default is_hdr=False")
+                # Enable High in SDR -> arms pwm_handoff (0x042C=0xF5, SC2E_4B=0x2E)
+                ctrl.request_set_mode(DimmingState.HIGH)
+                self.assertTrue(ctrl.wait_idle(5.0))
+                self.assertEqual(fake.regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH], 0x2E)
+                self.assertTrue(mgr.is_pwm_handoff_active())
+
+                # Enter HDR while desired_mode_hdr == UNKNOWN -> resyncs SC2E_4B=0xFF, preserves UNKNOWN!
+                ctrl.on_hdr_state_changed(True, "DP-1", "wp_color_manager_v1", delay_sec=0.0)
+                self.assertTrue(ctrl.wait_idle(5.0))
+                self.assertEqual(fake.regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH], 0xFF)
+                self.assertEqual(ctrl._settings.desired_mode_hdr, DimmingState.UNKNOWN)
+
+                # Safe state.json clearing (#12/#28): warm_status with 0x042C=0xF5 keeps state.json,
+                # warm_status with 0x042C=0xF1 (bit2==0) clears state.json automatically!
+                mgr.invalidate("test-keep")
+                mgr.warm_status()
+                self.assertTrue(mgr.is_pwm_handoff_active())
+
+                fake.regs[DdcCommandPolicy.REG_BL_MODE_GPIO] = 0xF1
+                mgr.invalidate("test-clear")
+                mgr.warm_status()
+                self.assertFalse(mgr.is_pwm_handoff_active())
+
+                # One-shot toggle target_override must NOT mutate saved toggle_target (#25/#35)
+                ctrl.set_toggle_target(DimmingState.HIGH)
+                fake.set_mode_registers_directly(DimmingState.OFF)
+                ctrl.request_toggle(target_override=DimmingState.LOW)
+                self.assertTrue(ctrl.wait_idle(5.0))
+                self.assertEqual(fake.get_exact_hardware_state(), DimmingState.LOW)
+                self.assertEqual(ctrl.get_ui_state().toggle_target, DimmingState.HIGH)
+            finally:
+                ctrl.shutdown()
+
+        # 4. Freedesktop .desktop Exec= double-quote + %% escaping (#28)
+        self.assertEqual(_quote_desktop_exec_arg("/usr/bin/xiaomi-dimming-gui"), "/usr/bin/xiaomi-dimming-gui")
+        self.assertEqual(
+            _quote_desktop_exec_arg("/home/my user/100% bin/app$1"),
+            '"/home/my user/100%% bin/app\\$1"',
+        )
+
+        # 5. restore_pwm_if_needed must raise on UNKNOWN state (#11)
+        fake_unk = FakeMonitor(4702)
+        fake_unk.regs[DdcCommandPolicy.REG_STRENGTH] = 0xAA  # Invalid hybrid -> UNKNOWN
+        eng_unk = DimmingEngine(
+            AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VERIFIED_PROFILES, False, _no_sleep
+        )
+        eng_unk._set_entered_ld_from_pwm(fake_unk, True)
+        with self.assertRaises(DdcTimeoutException):
+            eng_unk.restore_pwm_if_needed(fake_unk, Deadline(3000), OpStats())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
