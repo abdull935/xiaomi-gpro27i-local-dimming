@@ -3,10 +3,61 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 
 namespace XiaomiDimming
 {
+    internal static class DdcMutexFactory
+    {
+        /// <summary>
+        /// Opens or creates a named mutex accessible to both standard and UAC-elevated tokens
+        /// of the current Windows user (plus Builtin Administrators), preventing UnauthorizedAccessException
+        /// when a standard CLI runs alongside an elevated Intel tray while keeping Local\ mutex names
+        /// compatible with sibling DDC utilities and blocking other local users.
+        /// </summary>
+        public static Mutex OpenOrCreateCurrentUserMutex(string name, bool initiallyOwned, out bool createdNew)
+        {
+            MutexSecurity sec = null;
+            try
+            {
+                sec = new MutexSecurity();
+                sec.SetAccessRuleProtection(true, false);
+                using (var id = WindowsIdentity.GetCurrent())
+                {
+                    if (id != null && id.User != null)
+                    {
+                        sec.AddAccessRule(new MutexAccessRule(
+                            id.User,
+                            MutexRights.Synchronize | MutexRights.Modify,
+                            AccessControlType.Allow));
+                    }
+                }
+                sec.AddAccessRule(new MutexAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                    MutexRights.FullControl,
+                    AccessControlType.Allow));
+            }
+            catch
+            {
+                sec = null;
+            }
+
+            try
+            {
+                if (sec != null)
+                    return new Mutex(initiallyOwned, name, out createdNew, sec);
+                return new Mutex(initiallyOwned, name, out createdNew);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                createdNew = false;
+                return Mutex.OpenExisting(name, MutexRights.Synchronize | MutexRights.Modify);
+            }
+        }
+    }
+
     internal interface IDdcSession : IDisposable
     {
         string GpuVendor { get; }
@@ -2682,7 +2733,8 @@ namespace XiaomiDimming
                     if (useCrossProcessMutex)
                     {
                         bool createdNew;
-                        busMutex = new Mutex(false, @"Local\XiaomiGPro27iDdcBusLock_v2", out createdNew);
+                        busMutex = DdcMutexFactory.OpenOrCreateCurrentUserMutex(
+                            @"Local\XiaomiGPro27iDdcBusLock_v2", false, out createdNew);
                         try { acquired = busMutex.WaitOne(BusMutexWaitMs); }
                         catch (AbandonedMutexException) { acquired = true; }
                         if (!acquired)

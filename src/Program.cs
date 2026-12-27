@@ -70,6 +70,11 @@ namespace XiaomiDimming
         [DllImport("user32.dll")]
         public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
+        private const uint MSGFLT_ALLOW = 1u;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint msg, uint action, IntPtr changeInfo);
+
         public static readonly uint WM_REFRESH_TRAY = RegisterWindowMessage("XiaomiGPro27i_RefreshTray_v3");
 
         public event Action HotkeyPressed;
@@ -84,6 +89,10 @@ namespace XiaomiDimming
             var cp = new CreateParams();
             cp.Caption = "XiaomiGPro27iDimmingMsgWnd_v3";
             CreateHandle(cp);
+
+            // Allow non-elevated CLI instances to notify an elevated (Intel) tray window across UIPI.
+            try { ChangeWindowMessageFilterEx(Handle, WM_REFRESH_TRAY, MSGFLT_ALLOW, IntPtr.Zero); }
+            catch { }
 
             try
             {
@@ -649,6 +658,20 @@ namespace XiaomiDimming
 
         private void EnsureStartupPathUpToDate()
         {
+            bool taskEnabled = false;
+            try
+            {
+                string taskCmd;
+                TaskQueryStatus taskStatus = StartupTaskHelper.QueryTaskStatus(out taskCmd);
+                taskEnabled = (taskStatus == TaskQueryStatus.Exists || taskStatus == TaskQueryStatus.AccessDenied);
+                // Never auto-rewrite an elevated scheduled task to a user-writable path on launch.
+                // Only log if an elevated task exists; users update it explicitly via Start with Windows.
+            }
+            catch (Exception ex)
+            {
+                XiaomiMonitorController.Log.Warn("Could not query startup scheduled task status: " + ex.Message);
+            }
+
             bool regEnabled = false;
             try
             {
@@ -659,12 +682,21 @@ namespace XiaomiDimming
                         string existing = key.GetValue(RUN_VALUE_NAME) as string;
                         if (!string.IsNullOrEmpty(existing))
                         {
-                            regEnabled = true;
-                            string expected = "\"" + Application.ExecutablePath + "\"";
-                            if (!string.Equals(existing, expected, StringComparison.OrdinalIgnoreCase))
+                            if (taskEnabled)
                             {
-                                key.SetValue(RUN_VALUE_NAME, expected);
-                                XiaomiMonitorController.Log.Info("Updated Start-with-Windows registry path after executable move.");
+                                // Clean up duplicate HKCU Run entry so Windows does not launch two instances.
+                                key.DeleteValue(RUN_VALUE_NAME, false);
+                                XiaomiMonitorController.Log.Info("Removed duplicate HKCU Run startup entry (elevated scheduled task is active).");
+                            }
+                            else
+                            {
+                                regEnabled = true;
+                                string expected = "\"" + Application.ExecutablePath + "\"";
+                                if (!string.Equals(existing, expected, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    key.SetValue(RUN_VALUE_NAME, expected);
+                                    XiaomiMonitorController.Log.Info("Updated Start-with-Windows registry path after executable move.");
+                                }
                             }
                         }
                     }
@@ -673,34 +705,6 @@ namespace XiaomiDimming
             catch (Exception ex)
             {
                 XiaomiMonitorController.Log.Warn("Could not verify startup registry path: " + ex.Message);
-            }
-
-            bool taskEnabled = false;
-            // Avoid spawning schtasks.exe unnecessarily on non-elevated AMD/NVIDIA setups already using HKCU Run.
-            if (!regEnabled || IsProcessElevated())
-            {
-                try
-                {
-                    string taskCmd;
-                    if (StartupTaskHelper.TryGetTaskCommand(out taskCmd))
-                    {
-                        taskEnabled = true;
-                        string expectedExe = Application.ExecutablePath;
-                        string cleaned = (taskCmd ?? "").Trim().Trim('"');
-                        if (!string.Equals(cleaned, expectedExe, StringComparison.OrdinalIgnoreCase))
-                        {
-                            using (var id = WindowsIdentity.GetCurrent())
-                            {
-                                if (StartupTaskHelper.CreateOrUpdateTask(id.Name, expectedExe))
-                                    XiaomiMonitorController.Log.Info("Updated Start-with-Windows scheduled task path after executable move.");
-                            }
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    XiaomiMonitorController.Log.Warn("Could not verify startup scheduled task path: " + ex.Message);
-                }
             }
 
             cachedStartupEnabled = regEnabled || taskEnabled;
@@ -989,29 +993,6 @@ namespace XiaomiDimming
             catch { }
         }
 
-        private void MigrateIntelStartupIfNeeded()
-        {
-            try
-            {
-                if (!string.Equals(currentVendor, "Intel", StringComparison.OrdinalIgnoreCase)) return;
-                if (!IsProcessElevated() || !IsRegistryStartupEnabled()) return;
-
-                string userName;
-                using (var id = WindowsIdentity.GetCurrent()) { userName = id.Name; }
-
-                if (StartupTaskHelper.CreateOrUpdateTask(userName, Application.ExecutablePath))
-                {
-                    DeleteRegistryStartupValue();
-                    cachedStartupEnabled = true;
-                    XiaomiMonitorController.Log.Info("Migrated Start-with-Windows from HKCU Run to elevated scheduled task (" + StartupTaskHelper.TaskName + ").");
-                }
-            }
-            catch (Exception ex)
-            {
-                XiaomiMonitorController.Log.Warn("Could not migrate Intel startup entry: " + ex.Message);
-            }
-        }
-
         private void ToggleStartup()
         {
             try
@@ -1019,21 +1000,17 @@ namespace XiaomiDimming
                 bool enable = !QueryStartupEnabled();
                 if (enable)
                 {
+                    // Use the elevated scheduled task whenever running as Admin (avoids racing before
+                    // Intel vendor detection completes), on Intel GPUs, or if a task already exists.
                     bool useScheduledTask =
+                        IsProcessElevated() ||
+                        intelNeedsAdmin ||
                         string.Equals(currentVendor, "Intel", StringComparison.OrdinalIgnoreCase) ||
                         StartupTaskHelper.TaskExists();
 
                     if (useScheduledTask)
                     {
-                        string userName;
-                        using (var id = WindowsIdentity.GetCurrent()) { userName = id.Name; }
-
-                        if (StartupTaskHelper.CreateOrUpdateTask(userName, Application.ExecutablePath))
-                        {
-                            DeleteRegistryStartupValue();
-                            XiaomiMonitorController.Log.Info("Registered elevated Start-with-Windows scheduled task (" + StartupTaskHelper.TaskName + ").");
-                        }
-                        else
+                        if (!IsProcessElevated())
                         {
                             XiaomiMonitorController.Log.Warn("Could not create Start-with-Windows scheduled task (elevation required).");
                             trayIcon.ShowBalloonTip(
@@ -1041,6 +1018,30 @@ namespace XiaomiDimming
                                 "Xiaomi G Pro 27i",
                                 "Click 'Restart as Administrator' first to enable elevated Intel auto-start.",
                                 ToolTipIcon.Warning);
+                        }
+                        else
+                        {
+                            string userName;
+                            using (var id = WindowsIdentity.GetCurrent()) { userName = id.Name; }
+
+                            string secureExePath;
+                            if (StartupTaskHelper.TryInstallToSecureLocation(Application.ExecutablePath, out secureExePath) &&
+                                StartupTaskHelper.CreateOrUpdateTask(userName, secureExePath))
+                            {
+                                DeleteRegistryStartupValue();
+                                XiaomiMonitorController.Log.Info(
+                                    "Registered elevated Start-with-Windows scheduled task (" + StartupTaskHelper.TaskName +
+                                    ") pointing to locked Program Files path: " + secureExePath);
+                            }
+                            else
+                            {
+                                XiaomiMonitorController.Log.Warn("Could not install or register elevated Start-with-Windows scheduled task.");
+                                trayIcon.ShowBalloonTip(
+                                    3500,
+                                    "Xiaomi G Pro 27i",
+                                    "Could not register elevated auto-start in Program Files. Check diagnostics log.",
+                                    ToolTipIcon.Warning);
+                            }
                         }
                     }
                     else
@@ -1238,7 +1239,6 @@ namespace XiaomiDimming
                 lastSnapshot = res.Snapshot;
                 currentState = res.State;
                 lastRefreshUtc = DateTime.UtcNow;
-                MigrateIntelStartupIfNeeded();
 
                 bool isHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
                 lastKnownHdrState = isHdr;
@@ -1695,7 +1695,8 @@ namespace XiaomiDimming
             EnableHighDpiFallback();
 
             bool createdNew;
-            using (var singleInstance = new Mutex(true, @"Local\XiaomiGPro27iDimmingTrayApp_v3", out createdNew))
+            using (var singleInstance = DdcMutexFactory.OpenOrCreateCurrentUserMutex(
+                @"Local\XiaomiGPro27iDimmingTrayApp_v3", true, out createdNew))
             {
                 bool ownsMutex = createdNew;
                 if (!createdNew)

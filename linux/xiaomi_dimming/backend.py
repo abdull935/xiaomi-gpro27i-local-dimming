@@ -13,6 +13,7 @@ import fcntl
 import glob
 import json
 import os
+import stat
 import threading
 import time
 from pathlib import Path
@@ -304,7 +305,13 @@ class LinuxI2cSession:
         for path in bus_paths:
             bus_name = os.path.basename(path)
             is_display, gpu_vendor, conn_hint = _inspect_i2c_sysfs(bus_name)
-            if not explicit_bus and not is_display:
+            if not is_display:
+                if explicit_bus:
+                    return (
+                        None,
+                        f"Refusing to probe non-display I2C bus '{path}' "
+                        "(not a GPU/DRM display adapter; refusing SMBus/SPD traffic).",
+                    )
                 continue
 
             probed_display_buses += 1
@@ -393,18 +400,65 @@ class LinuxI2cSession:
 # Per-Session Runtime State Store (for CLI OSD-Off Handoff Across Invocations)
 # =========================================================================
 
-def get_runtime_dir() -> Path:
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg and os.path.isdir(xdg):
-        base = Path(xdg) / "xiaomi-dimming"
-    else:
-        base = Path(f"/tmp/xiaomi-dimming-{os.getuid()}")
-    base.mkdir(parents=True, exist_ok=True)
+def _is_safe_private_dir(path: Path, uid: int) -> bool:
+    """Verifies via lstat that path is a real directory (not a symlink) owned by uid
+    with no group/other permissions (0o077 == 0).
+    """
     try:
-        os.chmod(base, 0o700)
+        st = os.lstat(str(path))
     except OSError:
-        pass
-    return base
+        return False
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        return False
+    if st.st_uid != uid:
+        return False
+    if (st.st_mode & 0o077) != 0:
+        try:
+            os.chmod(str(path), 0o700)
+            st = os.lstat(str(path))
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077) != 0:
+            return False
+    return True
+
+
+def _ensure_private_user_dir(path: Path, uid: int) -> bool:
+    try:
+        if path.exists() or path.is_symlink():
+            return _is_safe_private_dir(path, uid)
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        return _is_safe_private_dir(path, uid)
+    except OSError:
+        return False
+
+
+def get_runtime_dir() -> Path:
+    uid = os.getuid()
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        try:
+            xdg_path = Path(xdg)
+            st = os.lstat(str(xdg_path))
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and not stat.S_ISLNK(st.st_mode)
+                and st.st_uid == uid
+                and (st.st_mode & 0o022) == 0
+            ):
+                candidate = xdg_path / "xiaomi-dimming"
+                if _ensure_private_user_dir(candidate, uid):
+                    return candidate
+        except OSError:
+            pass
+
+    # Never fall back to world-writable /tmp; use a private per-user directory under XDG_CACHE_HOME.
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    cache_root = Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")
+    fallback = cache_root / "xiaomi-dimming" / "run"
+    if not _ensure_private_user_dir(fallback, uid):
+        raise PermissionError(f"Unsafe or unwritable runtime directory: {fallback}")
+    return fallback
 
 
 class PwmHandoffStateStore:

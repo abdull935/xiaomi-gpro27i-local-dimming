@@ -1,8 +1,9 @@
 using System;
-using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace XiaomiDimming
@@ -158,9 +159,189 @@ namespace XiaomiDimming
         }
     }
 
+    public enum TaskQueryStatus
+    {
+        NotFound,
+        Exists,
+        AccessDenied
+    }
+
     internal static class StartupTaskHelper
     {
         public const string TaskName = "XiaomiDimmingAutoStart";
+
+        // Task Scheduler 2.0 COM constants (taskschd.h)
+        private const int TASK_CREATE_OR_UPDATE = 6;
+        private const int TASK_LOGON_INTERACTIVE_TOKEN = 3;
+        private const int HR_FILE_NOT_FOUND = unchecked((int)0x80070002);
+        private const int HR_PATH_NOT_FOUND = unchecked((int)0x80070003);
+        private const int HR_ACCESS_DENIED  = unchecked((int)0x80070005);
+
+        public static string SecureInstallDirectory
+        {
+            get
+            {
+                return Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    "XiaomiDimming");
+            }
+        }
+
+        public static string SecureInstallPath
+        {
+            get { return Path.Combine(SecureInstallDirectory, "XiaomiDimming.exe"); }
+        }
+
+        /// <summary>
+        /// Returns true only when <paramref name="executablePath"/> resolves to an .exe strictly
+        /// inside %ProgramFiles% or %ProgramFiles(x86)% with no reparse-point / symlink redirection.
+        /// Prevents registering an elevated HighestAvailable task pointing at a user-writable folder.
+        /// </summary>
+        public static bool IsSecureElevatedExecutablePath(string executablePath)
+        {
+            if (string.IsNullOrEmpty(executablePath)) return false;
+            string cleaned = executablePath.Trim().Trim('"');
+            if (string.IsNullOrEmpty(cleaned)) return false;
+
+            string full;
+            try { full = Path.GetFullPath(cleaned); }
+            catch { return false; }
+
+            if (!full.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            string[] allowedRoots = new string[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+            };
+
+            string matchedRoot = null;
+            for (int i = 0; i < allowedRoots.Length; i++)
+            {
+                string root = allowedRoots[i];
+                if (string.IsNullOrEmpty(root)) continue;
+                try { root = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+                catch { continue; }
+
+                string prefix = root + Path.DirectorySeparatorChar;
+                if (full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedRoot = root;
+                    break;
+                }
+            }
+            if (matchedRoot == null) return false;
+
+            // Reject any reparse point (symlink / junction) along the existing path beneath Program Files.
+            try
+            {
+                string cur = full;
+                while (!string.IsNullOrEmpty(cur) &&
+                       cur.Length > matchedRoot.Length &&
+                       cur.StartsWith(matchedRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (File.Exists(cur) || Directory.Exists(cur))
+                    {
+                        if ((File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0)
+                            return false;
+                    }
+                    string parent = Path.GetDirectoryName(cur);
+                    if (string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase))
+                        break;
+                    cur = parent;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool FilesHaveSameHash(string pathA, string pathB)
+        {
+            try
+            {
+                var infoA = new FileInfo(pathA);
+                var infoB = new FileInfo(pathB);
+                if (!infoA.Exists || !infoB.Exists || infoA.Length != infoB.Length)
+                    return false;
+                using (var sha = SHA256.Create())
+                using (var fsA = File.OpenRead(pathA))
+                using (var fsB = File.OpenRead(pathB))
+                {
+                    byte[] hashA = sha.ComputeHash(fsA);
+                    byte[] hashB = sha.ComputeHash(fsB);
+                    if (hashA.Length != hashB.Length) return false;
+                    for (int i = 0; i < hashA.Length; i++)
+                        if (hashA[i] != hashB[i]) return false;
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Ensures an elevated copy of the executable exists inside C:\Program Files\XiaomiDimming\.
+        /// Must be called from an elevated process; never writes through %TEMP%.
+        /// </summary>
+        public static bool TryInstallToSecureLocation(string sourceExePath, out string targetExePath)
+        {
+            targetExePath = null;
+            if (string.IsNullOrEmpty(sourceExePath)) return false;
+
+            string srcFull;
+            try { srcFull = Path.GetFullPath(sourceExePath.Trim().Trim('"')); }
+            catch { return false; }
+
+            if (IsSecureElevatedExecutablePath(srcFull))
+            {
+                targetExePath = srcFull;
+                return true;
+            }
+
+            if (!File.Exists(srcFull)) return false;
+
+            string dir = SecureInstallDirectory;
+            string dst = SecureInstallPath;
+            try
+            {
+                if (!Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+
+                if (!IsSecureElevatedExecutablePath(dst))
+                    return false;
+
+                if (!FilesHaveSameHash(srcFull, dst))
+                {
+                    string staged = Path.Combine(dir, "XiaomiDimming_" + Guid.NewGuid().ToString("N") + ".tmp");
+                    try
+                    {
+                        File.Copy(srcFull, staged, true);
+                        if (File.Exists(dst))
+                            File.Replace(staged, dst, null, true);
+                        else
+                            File.Move(staged, dst);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(staged)) File.Delete(staged); } catch { }
+                    }
+                }
+
+                targetExePath = dst;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
         public static string BuildTaskXml(string userId, string executablePath)
         {
@@ -220,66 +401,134 @@ namespace XiaomiDimming
                 .Replace("&amp;", "&");
         }
 
-        private static bool RunSchtasks(string arguments, out string stdout)
+        private static void ReleaseCom(object obj)
         {
-            stdout = "";
+            if (obj != null)
+            {
+                try { Marshal.FinalReleaseComObject(obj); } catch { }
+            }
+        }
+
+        private static Exception UnwrapComException(Exception ex)
+        {
+            var tie = ex as TargetInvocationException;
+            return (tie != null && tie.InnerException != null) ? tie.InnerException : ex;
+        }
+
+        private static bool OpenRootFolder(out object service, out object folder)
+        {
+            service = null;
+            folder = null;
             try
             {
-                string exe = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
-                var psi = new ProcessStartInfo
-                {
-                    FileName = exe,
-                    Arguments = arguments,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                using (var proc = Process.Start(psi))
-                {
-                    if (proc == null) return false;
-                    proc.ErrorDataReceived += delegate { };
-                    proc.BeginErrorReadLine();
-                    stdout = proc.StandardOutput.ReadToEnd();
-                    if (!proc.WaitForExit(5000))
-                    {
-                        try { proc.Kill(); } catch { }
-                        return false;
-                    }
-                    return proc.ExitCode == 0;
-                }
+                Type svcType = Type.GetTypeFromProgID("Schedule.Service");
+                if (svcType == null) return false;
+                service = Activator.CreateInstance(svcType);
+                if (service == null) return false;
+                svcType.InvokeMember("Connect", BindingFlags.InvokeMethod, null, service, null);
+                folder = svcType.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, service, new object[] { @"\" });
+                return folder != null;
             }
             catch
             {
+                ReleaseCom(folder);
+                ReleaseCom(service);
+                folder = null;
+                service = null;
                 return false;
+            }
+        }
+
+        public static TaskQueryStatus QueryTaskStatus(out string commandPath)
+        {
+            commandPath = null;
+            object service = null;
+            object folder = null;
+            object task = null;
+            try
+            {
+                if (!OpenRootFolder(out service, out folder))
+                    return TaskQueryStatus.NotFound;
+
+                task = folder.GetType().InvokeMember(
+                    "GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { TaskName });
+                if (task == null)
+                    return TaskQueryStatus.NotFound;
+
+                string xml = task.GetType().InvokeMember(
+                    "Xml", BindingFlags.GetProperty, null, task, null) as string;
+                commandPath = ExtractCommandFromTaskXml(xml);
+                return TaskQueryStatus.Exists;
+            }
+            catch (Exception ex)
+            {
+                Exception inner = UnwrapComException(ex);
+                if (inner is UnauthorizedAccessException)
+                    return TaskQueryStatus.AccessDenied;
+                if (inner is FileNotFoundException || inner is DirectoryNotFoundException)
+                    return TaskQueryStatus.NotFound;
+                int hr = Marshal.GetHRForException(inner);
+                if (hr == HR_ACCESS_DENIED)
+                    return TaskQueryStatus.AccessDenied;
+                if (hr == HR_FILE_NOT_FOUND || hr == HR_PATH_NOT_FOUND)
+                    return TaskQueryStatus.NotFound;
+                return TaskQueryStatus.NotFound;
+            }
+            finally
+            {
+                ReleaseCom(task);
+                ReleaseCom(folder);
+                ReleaseCom(service);
             }
         }
 
         public static bool TaskExists()
         {
             string unused;
-            return RunSchtasks("/Query /TN \"" + TaskName + "\"", out unused);
+            TaskQueryStatus st = QueryTaskStatus(out unused);
+            return st == TaskQueryStatus.Exists || st == TaskQueryStatus.AccessDenied;
         }
 
         public static bool TryGetTaskCommand(out string commandPath)
         {
-            commandPath = null;
-            string xml;
-            if (!RunSchtasks("/Query /TN \"" + TaskName + "\" /XML", out xml))
-                return false;
-            commandPath = ExtractCommandFromTaskXml(xml);
-            return !string.IsNullOrEmpty(commandPath);
+            return QueryTaskStatus(out commandPath) == TaskQueryStatus.Exists && !string.IsNullOrEmpty(commandPath);
         }
 
+        /// <summary>
+        /// Registers or updates the elevated logon task strictly in-memory via Task Scheduler COM
+        /// (Schedule.Service) — zero temporary XML files on disk and zero %TEMP% TOCTOU race.
+        /// Refuses any executable path outside %ProgramFiles%.
+        /// </summary>
         public static bool CreateOrUpdateTask(string userId, string executablePath)
         {
-            string tempXml = Path.Combine(Path.GetTempPath(), "XiaomiDimmingTask_" + Guid.NewGuid().ToString("N") + ".xml");
+            if (!IsSecureElevatedExecutablePath(executablePath))
+                return false;
+
+            object service = null;
+            object folder = null;
+            object registered = null;
             try
             {
-                File.WriteAllText(tempXml, BuildTaskXml(userId, executablePath), Encoding.Unicode);
-                string unused;
-                return RunSchtasks("/Create /TN \"" + TaskName + "\" /XML \"" + tempXml + "\" /F", out unused);
+                if (!OpenRootFolder(out service, out folder))
+                    return false;
+
+                string xml = BuildTaskXml(userId, executablePath);
+                registered = folder.GetType().InvokeMember(
+                    "RegisterTask",
+                    BindingFlags.InvokeMethod,
+                    null,
+                    folder,
+                    new object[]
+                    {
+                        TaskName,
+                        xml,
+                        TASK_CREATE_OR_UPDATE,
+                        null,
+                        null,
+                        TASK_LOGON_INTERACTIVE_TOKEN,
+                        ""
+                    });
+                return registered != null;
             }
             catch
             {
@@ -287,14 +536,42 @@ namespace XiaomiDimming
             }
             finally
             {
-                try { if (File.Exists(tempXml)) File.Delete(tempXml); } catch { }
+                ReleaseCom(registered);
+                ReleaseCom(folder);
+                ReleaseCom(service);
             }
         }
 
         public static bool DeleteTask()
         {
-            string unused;
-            return RunSchtasks("/Delete /TN \"" + TaskName + "\" /F", out unused);
+            object service = null;
+            object folder = null;
+            try
+            {
+                if (!OpenRootFolder(out service, out folder))
+                    return false;
+
+                folder.GetType().InvokeMember(
+                    "DeleteTask",
+                    BindingFlags.InvokeMethod,
+                    null,
+                    folder,
+                    new object[] { TaskName, 0 });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Exception inner = UnwrapComException(ex);
+                int hr = Marshal.GetHRForException(inner);
+                if (inner is FileNotFoundException || hr == HR_FILE_NOT_FOUND || hr == HR_PATH_NOT_FOUND)
+                    return true;
+                return false;
+            }
+            finally
+            {
+                ReleaseCom(folder);
+                ReleaseCom(service);
+            }
         }
     }
 

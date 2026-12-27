@@ -1392,6 +1392,39 @@ namespace XiaomiDimming
                 "Command path with spaces must be XML-quoted");
             string spacedExtracted = StartupTaskHelper.ExtractCommandFromTaskXml(spacedXml).Trim('"');
             Assert(spacedExtracted == spacedExe, "Spaced path round-trip mismatch: " + spacedExtracted);
+
+            // Stage 1 security guardrails: elevated tasks MUST only accept locked %ProgramFiles% .exe paths
+            string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            Assert(StartupTaskHelper.IsSecureElevatedExecutablePath(Path.Combine(pf, @"XiaomiDimming\XiaomiDimming.exe")),
+                "Program Files path must be accepted for elevated task");
+            Assert(!StartupTaskHelper.IsSecureElevatedExecutablePath(@"C:\Users\Alex\Downloads\XiaomiDimming.exe"),
+                "User Downloads path must be rejected for elevated task");
+            Assert(!StartupTaskHelper.IsSecureElevatedExecutablePath(pf + @"Evil\XiaomiDimming.exe"),
+                "Prefix-spoofed Program FilesEvil path must be rejected");
+            Assert(!StartupTaskHelper.IsSecureElevatedExecutablePath(Path.Combine(pf, @"XiaomiDimming\..\..\Users\Alex\XiaomiDimming.exe")),
+                "Traversal outside Program Files must be rejected");
+            Assert(!StartupTaskHelper.IsSecureElevatedExecutablePath(Path.Combine(pf, @"XiaomiDimming\script.bat")),
+                "Non-.exe path must be rejected");
+            Assert(!StartupTaskHelper.CreateOrUpdateTask(user, @"C:\Users\Alex\Downloads\XiaomiDimming.exe"),
+                "CreateOrUpdateTask must refuse user-writable executable path");
+
+            // Cross-privilege current-user mutex factory round-trip (Local\ namespace compatibility)
+            bool mtxCreated;
+            string testMtxName = @"Local\XiaomiGPro27iSelfTestMutex_" + Guid.NewGuid().ToString("N");
+            using (var m1 = DdcMutexFactory.OpenOrCreateCurrentUserMutex(testMtxName, false, out mtxCreated))
+            {
+                Assert(m1 != null && mtxCreated, "Expected fresh current-user mutex creation");
+                Assert(m1.WaitOne(1000), "Must acquire fresh current-user mutex");
+                try
+                {
+                    bool mtxCreated2;
+                    using (var m2 = DdcMutexFactory.OpenOrCreateCurrentUserMutex(testMtxName, false, out mtxCreated2))
+                    {
+                        Assert(m2 != null && !mtxCreated2, "Expected opening existing current-user mutex");
+                    }
+                }
+                finally { m1.ReleaseMutex(); }
+            }
         }
 
         // =====================================================================
