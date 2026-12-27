@@ -825,6 +825,11 @@ namespace XiaomiDimming
                 Assert(loaded.EnforceMode && loaded.DesiredMode == DimmingState.Medium, "Loaded enforce/desired");
                 Assert(loaded.LeftClick == LeftClickAction.Menu, "Loaded left_click");
                 Assert(loaded.AllowUnknownFirmware, "Loaded allow_unknown_firmware");
+
+                def.ToggleTarget = DimmingState.Low;
+                def.SaveTo(tmpPath);
+                var loadedLow = AppSettings.LoadFrom(tmpPath);
+                Assert(loadedLow.ToggleTarget == DimmingState.Low, "Loaded target Low");
             }
             finally
             {

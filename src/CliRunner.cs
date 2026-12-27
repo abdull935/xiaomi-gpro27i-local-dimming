@@ -209,7 +209,7 @@ namespace XiaomiDimming
             w.WriteLine("Commands:");
             w.WriteLine("  status   Read current hardware Local Dimming mode & SC2E registers (read-only)");
             w.WriteLine("  probe    Full read-only monitor, EDID, VCP, panel ID & firmware gate diagnostics");
-            w.WriteLine("  toggle   Flip Off <-> High (or Medium, based on Toggle Target setting)");
+            w.WriteLine("  toggle   Flip Off <-> High (or Medium/Low, based on Toggle Target setting)");
             w.WriteLine("  high     Switch Local Dimming to High");
             w.WriteLine("  medium   Switch Local Dimming to Medium");
             w.WriteLine("  low      Switch Local Dimming to Low");

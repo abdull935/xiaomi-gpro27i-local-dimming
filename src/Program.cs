@@ -191,11 +191,11 @@ namespace XiaomiDimming
         private readonly ToolStripMenuItem medItem;
         private readonly ToolStripMenuItem lowItem;
         private readonly ToolStripMenuItem offItem;
-        private readonly ToolStripMenuItem targetParent;
         private readonly ToolStripMenuItem hotkeyParent;
         private readonly ToolStripMenuItem leftClickParent;
         private readonly ToolStripMenuItem targetHighItem;
         private readonly ToolStripMenuItem targetMedItem;
+        private readonly ToolStripMenuItem targetLowItem;
         private readonly ToolStripMenuItem leftClickToggleItem;
         private readonly ToolStripMenuItem leftClickMenuItem;
         private readonly ToolStripMenuItem enforceItem;
@@ -347,10 +347,9 @@ namespace XiaomiDimming
             lowItem  = MakeRadioItem("Low",    menuFont, (s, e) => TriggerSetMode(DimmingState.Low));
             offItem  = MakeRadioItem("Off",    menuFont, (s, e) => TriggerSetMode(DimmingState.Off));
 
-            targetParent = MakeMenuItem("Toggle Target", menuFont, true, null);
-            targetHighItem = MakeRadioItem("High (Off \u2194 High)",     menuFont, (s, e) => SetToggleTarget(DimmingState.High));
-            targetMedItem  = MakeRadioItem("Medium (Off \u2194 Medium)", menuFont, (s, e) => SetToggleTarget(DimmingState.Medium));
-            targetParent.DropDownItems.AddRange(new ToolStripItem[] { targetHighItem, targetMedItem });
+            targetHighItem = MakeRadioItem("Toggle Target: High",   menuFont, (s, e) => SetToggleTarget(DimmingState.High));
+            targetMedItem  = MakeRadioItem("Toggle Target: Medium", menuFont, (s, e) => SetToggleTarget(DimmingState.Medium));
+            targetLowItem  = MakeRadioItem("Toggle Target: Low",    menuFont, (s, e) => SetToggleTarget(DimmingState.Low));
 
             leftClickParent = MakeMenuItem("Left-Click Action", menuFont, true, null);
             leftClickToggleItem = MakeRadioItem("Toggle Local Dimming", menuFont, (s, e) => SetLeftClickAction(LeftClickAction.Toggle));
@@ -403,7 +402,10 @@ namespace XiaomiDimming
 
             var settingsParent = MakeMenuItem("Settings", menuFont, true, null);
             settingsParent.Tag = "settings";
-            settingsParent.DropDownItems.Add(targetParent);
+            settingsParent.DropDownItems.Add(targetHighItem);
+            settingsParent.DropDownItems.Add(targetMedItem);
+            settingsParent.DropDownItems.Add(targetLowItem);
+            settingsParent.DropDownItems.Add(MakeMenuSeparator());
             settingsParent.DropDownItems.Add(hotkeyParent);
             settingsParent.DropDownItems.Add(leftClickParent);
             settingsParent.DropDownItems.Add(MakeMenuSeparator());
@@ -923,7 +925,9 @@ namespace XiaomiDimming
 
         private void SetToggleTarget(DimmingState target)
         {
-            settings.ToggleTarget = (target == DimmingState.Medium) ? DimmingState.Medium : DimmingState.High;
+            if (target == DimmingState.Medium) settings.ToggleTarget = DimmingState.Medium;
+            else if (target == DimmingState.Low) settings.ToggleTarget = DimmingState.Low;
+            else settings.ToggleTarget = DimmingState.High;
             settings.Save();
             SyncUi();
         }
@@ -1276,11 +1280,12 @@ namespace XiaomiDimming
             WorkerAction action, OperationResult res, bool allowEnforceOnMismatch,
             bool isEnforceApply, bool startedInHdr)
         {
+            // Release busyFlag on the UI thread before SyncUi() so the tray icon and status dot
+            // immediately switch from blue ("busy") back to the actual monitor state.
+            Interlocked.Exchange(ref busyFlag, 0);
+
             if (isDisposing || res == null)
-            {
-                Interlocked.Exchange(ref busyFlag, 0);
                 return;
-            }
 
             lastResult = res;
             if (res.GateResult != null) lastGate = res.GateResult;
@@ -1437,9 +1442,6 @@ namespace XiaomiDimming
                 }
             }
 
-            // Release busyFlag now on the UI thread immediately before draining any queued/follow-up op (#20).
-            Interlocked.Exchange(ref busyFlag, 0);
-
             // Drain any queued request (user input takes priority over one-shot enforce)
             WorkerAction nextAction = WorkerAction.Status;
             DimmingState nextTarget = DimmingState.Unknown;
@@ -1507,7 +1509,8 @@ namespace XiaomiDimming
             string stateText = currentState == DimmingState.Unknown ? "UNKNOWN" : currentState.ToString().ToUpperInvariant();
             string connText = string.IsNullOrEmpty(currentConnector) ? "" : (" \u00B7 " + currentConnector);
             string vendorText = string.IsNullOrEmpty(currentVendor) ? "" : (" \u00B7 " + currentVendor);
-            string targetLabel = settings.ToggleTarget == DimmingState.Medium ? "Medium" : "High";
+            string targetLabel = settings.ToggleTarget == DimmingState.Medium ? "Medium"
+                               : (settings.ToggleTarget == DimmingState.Low ? "Low" : "High");
 
             FirmwareGateResult g = lastGate ?? XiaomiMonitorController.LastGateResult;
             bool unverifiedOverride = (g != null && g.UsedUnverifiedOverride);
@@ -1548,8 +1551,9 @@ namespace XiaomiDimming
             lowItem.Checked  = (currentState == DimmingState.Low);
             offItem.Checked  = (currentState == DimmingState.Off);
 
-            targetHighItem.Checked = (settings.ToggleTarget != DimmingState.Medium);
+            targetHighItem.Checked = (settings.ToggleTarget != DimmingState.Medium && settings.ToggleTarget != DimmingState.Low);
             targetMedItem.Checked  = (settings.ToggleTarget == DimmingState.Medium);
+            targetLowItem.Checked  = (settings.ToggleTarget == DimmingState.Low);
 
             leftClickToggleItem.Checked = (settings.LeftClick != LeftClickAction.Menu);
             leftClickMenuItem.Checked   = (settings.LeftClick == LeftClickAction.Menu);

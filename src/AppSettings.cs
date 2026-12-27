@@ -91,7 +91,8 @@ namespace XiaomiDimming
 
                         if (k == "hotkey") s.HotkeyId = v;
                         else if (k == "target")
-                            s.ToggleTarget = (vl == "medium" || vl == "med") ? DimmingState.Medium : DimmingState.High;
+                            s.ToggleTarget = (vl == "medium" || vl == "med") ? DimmingState.Medium
+                                           : (vl == "low" ? DimmingState.Low : DimmingState.High);
                         else if (k == "theme")
                             s.Theme = (vl == "light") ? ThemeMode.Light : ThemeMode.Dark;
                         else if (k == "popups")
@@ -136,7 +137,8 @@ namespace XiaomiDimming
 
                 string[] lines = new string[] {
                     "hotkey=" + HotkeyId,
-                    "target=" + (ToggleTarget == DimmingState.Medium ? "medium" : "high"),
+                    "target=" + (ToggleTarget == DimmingState.Medium ? "medium"
+                               : (ToggleTarget == DimmingState.Low ? "low" : "high")),
                     "theme=" + (Theme == ThemeMode.Light ? "light" : "dark"),
                     "popups=" + (ShowNotifications ? "true" : "false"),
                     "allow_unknown_firmware=" + (AllowUnknownFirmware ? "true" : "false"),
