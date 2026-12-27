@@ -574,6 +574,20 @@ namespace XiaomiDimming
             }
         }
 
+        /// <summary>
+        /// Returns the controlled bit mask for an allowed register write (1-bits are controlled by this app;
+        /// 0-bits are preserved read-modify-write bits owned by monitor firmware).
+        /// </summary>
+        public static byte GetControlledBitMask(uint addr)
+        {
+            if (addr == REG_ENABLE) return 0x40;
+            if (addr == REG_GAIN_LO) return 0xF0;
+            if (addr == REG_GAIN_HI) return 0x01;
+            if (addr == REG_PARAM2) return 0x0F;
+            if (addr == REG_BL_MODE_GPIO) return 0x04;
+            return 0xFF;
+        }
+
         private static uint ReadU32BE(byte[] b, int offset)
         {
             return ((uint)b[offset] << 24) |

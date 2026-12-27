@@ -748,6 +748,10 @@ namespace XiaomiDimming
         private readonly Button clearBtn;
         private readonly Button cancelBtn;
         private readonly ThemePalette palette;
+        private readonly Font dlgFont;
+        private readonly Font previewFont;
+        private readonly Font statusFont;
+        private readonly Font saveFont;
 
         public uint SelectedModifiers { get; private set; }
         public Keys SelectedKey { get; private set; }
@@ -771,7 +775,11 @@ namespace XiaomiDimming
             KeyPreview = true;
             BackColor = palette.MenuBg;
             ForeColor = palette.TextPrimary;
-            Font = new Font("Segoe UI", 9.5f);
+            dlgFont = new Font("Segoe UI", 9.5f);
+            previewFont = new Font("Segoe UI Semibold", 12f);
+            statusFont = new Font("Segoe UI", 8.2f);
+            saveFont = new Font("Segoe UI Semibold", 8.8f);
+            Font = dlgFont;
 
             var titleLbl = new Label
             {
@@ -785,7 +793,7 @@ namespace XiaomiDimming
                 Text = SelectedLabel,
                 Left = 16, Top = 40, Width = 308, Height = 44,
                 TextAlign = ContentAlignment.MiddleCenter,
-                Font = new Font("Segoe UI Semibold", 12f),
+                Font = previewFont,
                 BackColor = palette.MenuHoverBg,
                 ForeColor = palette.Accent,
                 BorderStyle = BorderStyle.FixedSingle
@@ -796,7 +804,7 @@ namespace XiaomiDimming
                 Text = "Tip: Use Ctrl/Alt/Shift + key, or a function key (F1-F24).",
                 Left = 16, Top = 92, Width = 308, Height = 36,
                 ForeColor = palette.TextSecondary,
-                Font = new Font("Segoe UI", 8.2f)
+                Font = statusFont
             };
 
             saveBtn = new Button
@@ -806,7 +814,7 @@ namespace XiaomiDimming
                 FlatStyle = FlatStyle.Flat,
                 BackColor = palette.Accent,
                 ForeColor = Color.FromArgb(18, 20, 26),
-                Font = new Font("Segoe UI Semibold", 8.8f),
+                Font = saveFont,
                 Enabled = (currentKey != Keys.None)
             };
             saveBtn.FlatAppearance.BorderSize = 0;
@@ -857,6 +865,18 @@ namespace XiaomiDimming
                 NativeDwm.ApplyDarkTitleBar(Handle, palette.IsDark);
                 NativeDwm.ApplyRoundedCorners(Handle);
             };
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (dlgFont != null) dlgFont.Dispose();
+                if (previewFont != null) previewFont.Dispose();
+                if (statusFont != null) statusFont.Dispose();
+                if (saveFont != null) saveFont.Dispose();
+            }
+            base.Dispose(disposing);
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)

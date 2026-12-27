@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace XiaomiDimming
 {
@@ -39,8 +40,20 @@ namespace XiaomiDimming
 
             lock (sync)
             {
+                Mutex logMutex = null;
+                bool acquired = false;
                 try
                 {
+                    try
+                    {
+                        bool created;
+                        logMutex = DdcMutexFactory.OpenOrCreateCurrentUserMutex(
+                            @"Local\XiaomiGPro27iLogLock_v1", false, out created);
+                        try { acquired = logMutex.WaitOne(250); }
+                        catch (AbandonedMutexException) { acquired = true; }
+                    }
+                    catch { }
+
                     string dir = Path.GetDirectoryName(logPath);
                     if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                         Directory.CreateDirectory(dir);
@@ -51,6 +64,14 @@ namespace XiaomiDimming
                 catch
                 {
                     // Logging must never crash monitor operations or UI
+                }
+                finally
+                {
+                    if (logMutex != null)
+                    {
+                        if (acquired) { try { logMutex.ReleaseMutex(); } catch { } }
+                        try { logMutex.Dispose(); } catch { }
+                    }
                 }
             }
         }
@@ -95,17 +116,32 @@ namespace XiaomiDimming
 
         public string[] GetLastLines(int maxLines)
         {
+            const long MaxTailBytes = 64 * 1024; // Bound UI-thread memory even if rotation ever lagged (#23).
             if (maxLines <= 0) return new string[0];
             lock (sync)
             {
                 try
                 {
                     if (!File.Exists(logPath)) return new string[0];
-                    string[] all = File.ReadAllLines(logPath, Encoding.UTF8);
-                    if (all.Length <= maxLines) return all;
-                    string[] tail = new string[maxLines];
-                    Array.Copy(all, all.Length - maxLines, tail, 0, maxLines);
-                    return tail;
+                    var lines = new List<string>();
+                    using (var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        bool seeked = false;
+                        if (fs.Length > MaxTailBytes)
+                        {
+                            fs.Seek(-MaxTailBytes, SeekOrigin.End);
+                            seeked = true;
+                        }
+                        using (var sr = new StreamReader(fs, Encoding.UTF8, true))
+                        {
+                            if (seeked) sr.ReadLine(); // Discard partial first line after mid-file seek
+                            string ln;
+                            while ((ln = sr.ReadLine()) != null)
+                                lines.Add(ln);
+                        }
+                    }
+                    if (lines.Count <= maxLines) return lines.ToArray();
+                    return lines.GetRange(lines.Count - maxLines, maxLines).ToArray();
                 }
                 catch
                 {

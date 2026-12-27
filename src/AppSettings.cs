@@ -61,14 +61,14 @@ namespace XiaomiDimming
                 string dir = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                     "XiaomiDimming");
-                Directory.CreateDirectory(dir);
                 return Path.Combine(dir, "config.txt");
             }
         }
 
         public static AppSettings Load()
         {
-            return LoadFrom(ConfigPath);
+            try { return LoadFrom(ConfigPath); }
+            catch { return new AppSettings(); }
         }
 
         public static AppSettings LoadFrom(string path)
@@ -127,13 +127,14 @@ namespace XiaomiDimming
 
         public void SaveTo(string path)
         {
+            string tmpPath = null;
             try
             {
                 string dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                     Directory.CreateDirectory(dir);
 
-                File.WriteAllLines(path, new string[] {
+                string[] lines = new string[] {
                     "hotkey=" + HotkeyId,
                     "target=" + (ToggleTarget == DimmingState.Medium ? "medium" : "high"),
                     "theme=" + (Theme == ThemeMode.Light ? "light" : "dark"),
@@ -144,9 +145,25 @@ namespace XiaomiDimming
                     "desired_mode_sdr=" + DesiredModeSdr.ToString().ToLowerInvariant(),
                     "desired_mode_hdr=" + DesiredModeHdr.ToString().ToLowerInvariant(),
                     "left_click=" + (LeftClick == LeftClickAction.Menu ? "menu" : "toggle")
-                });
+                };
+
+                // Atomic write via unique temp file in same directory so concurrent saves/crashes never truncate config.txt (#22).
+                tmpPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                File.WriteAllLines(tmpPath, lines);
+                if (File.Exists(path))
+                    File.Replace(tmpPath, path, null, true);
+                else
+                    File.Move(tmpPath, path);
+                tmpPath = null;
             }
             catch { }
+            finally
+            {
+                if (!string.IsNullOrEmpty(tmpPath))
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
+            }
         }
 
         private static DimmingState ParseMode(string vl)
@@ -803,21 +820,39 @@ namespace XiaomiDimming
 
         private static bool GetColorStateOnSupportedMonitor(out bool isAcmOut)
         {
+            const int ERROR_INSUFFICIENT_BUFFER = 122;
             isAcmOut = false;
             try
             {
-                uint pathCount, modeCount;
-                if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out pathCount, out modeCount) != 0)
-                    return false;
-                if (pathCount == 0 || pathCount > 64)
-                    return false;
+                uint pathCount = 0, modeCount = 0;
+                DISPLAYCONFIG_PATH_INFO[] paths = null;
+                DISPLAYCONFIG_MODE_INFO[] modes = null;
+                bool queried = false;
 
-                var paths = new DISPLAYCONFIG_PATH_INFO[pathCount];
-                var modes = new DISPLAYCONFIG_MODE_INFO[Math.Max(1u, modeCount)];
-                if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero) != 0)
+                // Retry loop for ERROR_INSUFFICIENT_BUFFER while display topology mutates during Win+Alt+B (#17).
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out pathCount, out modeCount) != 0)
+                        return false;
+                    if (pathCount == 0 || pathCount > 64)
+                        return false;
+
+                    paths = new DISPLAYCONFIG_PATH_INFO[pathCount];
+                    modes = new DISPLAYCONFIG_MODE_INFO[Math.Max(1u, modeCount)];
+                    int qRes = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero);
+                    if (qRes == 0)
+                    {
+                        queried = true;
+                        break;
+                    }
+                    if (qRes != ERROR_INSUFFICIENT_BUFFER)
+                        return false;
+                }
+                if (!queried || paths == null)
                     return false;
 
                 bool matchedSupportedTarget = false;
+                bool anyTargetHadEdid = false;
                 bool anyHdrActive = false;
                 bool anyAcmActive = false;
 
@@ -837,16 +872,23 @@ namespace XiaomiDimming
                     targetName.header.adapterId = adapterId;
                     targetName.header.id = targetId;
 
-                    if (DisplayConfigGetDeviceInfo(ref targetName) == 0 &&
-                        IsSupportedMonitorEdid(targetName.edidManufactureId, targetName.edidProductCodeId))
+                    if (DisplayConfigGetDeviceInfo(ref targetName) == 0)
                     {
-                        matchedSupportedTarget = true;
-                        isAcmOut = targetAcm;
-                        if (targetHdr) return true;
+                        if (targetName.edidManufactureId != 0 || targetName.edidProductCodeId != 0)
+                            anyTargetHadEdid = true;
+
+                        if (IsSupportedMonitorEdid(targetName.edidManufactureId, targetName.edidProductCodeId))
+                        {
+                            matchedSupportedTarget = true;
+                            isAcmOut = targetAcm;
+                            if (targetHdr) return true;
+                        }
                     }
                 }
 
                 if (matchedSupportedTarget) return false;
+                // Do not let HDR on an unrelated secondary TV/monitor trigger HDR mode on Xiaomi (#17).
+                if (anyTargetHadEdid) return false;
                 isAcmOut = anyAcmActive;
                 return anyHdrActive;
             }

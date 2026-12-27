@@ -176,9 +176,21 @@ namespace XiaomiDimming
                         stderr.WriteLine("Measured registers: [" + res.Snapshot.FormatRegisters() + "]");
                 }
 
-                if (res.Success && isWriteCmd && notifyTrayOnChange != null)
+                if (res.Success && isWriteCmd)
                 {
-                    notifyTrayOnChange();
+                    // Keep Enforce Mode's saved SDR/HDR target synced with real CLI writes (#33).
+                    if (mgr == null && settings != null && res.State != DimmingState.Unknown)
+                    {
+                        try
+                        {
+                            bool isHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
+                            settings.SetDesiredMode(isHdr, res.State);
+                            settings.Save();
+                        }
+                        catch { }
+                    }
+                    if (notifyTrayOnChange != null)
+                        notifyTrayOnChange();
                 }
 
                 return res.Success ? 0 : ExitCodeForError(res.ErrorKind);

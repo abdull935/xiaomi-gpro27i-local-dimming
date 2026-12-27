@@ -1568,6 +1568,89 @@ namespace XiaomiDimming
             }
         }
 
+        // =====================================================================
+        // Test 29: Stage 2 Rollback Safety, Atomic Config & Bounded Log Tail
+        // =====================================================================
+        private static void TestStage2RollbackAndStability()
+        {
+            // A. Controlled bit masks match DdcCommandPolicy.CheckWrite exactly (#7)
+            Assert(DdcCommandPolicy.GetControlledBitMask(DdcCommandPolicy.REG_ENABLE) == 0x40, "SC2E_8C mask must be 0x40");
+            Assert(DdcCommandPolicy.GetControlledBitMask(DdcCommandPolicy.REG_GAIN_LO) == 0xF0, "SC2E_78 mask must be 0xF0");
+            Assert(DdcCommandPolicy.GetControlledBitMask(DdcCommandPolicy.REG_GAIN_HI) == 0x01, "SC2E_79 mask must be 0x01");
+            Assert(DdcCommandPolicy.GetControlledBitMask(DdcCommandPolicy.REG_PARAM2) == 0x0F, "SC2E_3E mask must be 0x0F");
+            Assert(DdcCommandPolicy.GetControlledBitMask(DdcCommandPolicy.REG_BL_MODE_GPIO) == 0x04, "0x042C mask must be 0x04");
+            Assert(DdcCommandPolicy.GetControlledBitMask(DdcCommandPolicy.REG_GLOBAL_STRENGTH) == 0xFF, "SC2E_4B mask must be 0xFF");
+
+            // B. Failed SC2E_4B write when already in target LD state MUST NOT silently return success (#6)
+            string tmpFlag = Path.Combine(Path.GetTempPath(), "xiaomi_stage2_rb_" + Guid.NewGuid().ToString("N") + ".flag");
+            try
+            {
+                long boot = 500000000000000000L;
+                File.WriteAllText(tmpFlag, boot.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                var fake = new FakeMonitor(2901);
+                fake.Regs[DdcCommandPolicy.REG_STRENGTH] = 0xFF;
+                fake.Regs[DdcCommandPolicy.REG_ENABLE]   = 0x40;
+                fake.Regs[DdcCommandPolicy.REG_GAIN_LO]  = 0xF3;
+                fake.Regs[DdcCommandPolicy.REG_GAIN_HI]  = 0x24;
+                fake.Regs[DdcCommandPolicy.REG_PARAM2]   = 0x88;
+                fake.Regs[DdcCommandPolicy.REG_FLOOR1]   = 0x00;
+                fake.Regs[DdcCommandPolicy.REG_FLOOR2]   = 0x00;
+                fake.VcpBrightness = 100; // Target SC2E_4B = 0xFF
+                fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] = 0xF5;
+                fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] = 0x2E; // Needs brightness update to 0xFF
+                fake.ForceWriteFailAddress = DdcCommandPolicy.REG_GLOBAL_STRENGTH; // Fail SC2E_4B write!
+
+                var eng = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep, tmpFlag, () => boot, () => true);
+                eng.RollbackBudgetMs = 80;
+                eng.PostRollbackMeasureBudgetMs = 80;
+
+                bool threw = false;
+                try
+                {
+                    eng.SetMode(fake, DimmingState.High, new Deadline(120), new OpStats());
+                }
+                catch (DdcTimeoutException) { threw = true; }
+                catch (PartialStateException) { threw = true; }
+                Assert(threw, "Failed SC2E_4B write MUST throw (never silently return success when SC2E regs already match target)");
+            }
+            finally
+            {
+                try { if (File.Exists(tmpFlag)) File.Delete(tmpFlag); } catch { }
+            }
+
+            // C. Atomic AppSettings.SaveTo round-trip leaves no leftover .tmp files (#22)
+            string tmpDir = Path.Combine(Path.GetTempPath(), "xiaomi_stage2_cfg_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tmpDir);
+                string cfg = Path.Combine(tmpDir, "config.txt");
+                var s = new AppSettings { EnforceMode = true, DesiredModeSdr = DimmingState.Off, DesiredModeHdr = DimmingState.High };
+                s.SaveTo(cfg);
+                s.DesiredModeSdr = DimmingState.Low;
+                s.SaveTo(cfg);
+                var reloaded = AppSettings.LoadFrom(cfg);
+                Assert(reloaded.EnforceMode && reloaded.DesiredModeSdr == DimmingState.Low && reloaded.DesiredModeHdr == DimmingState.High,
+                    "Atomic SaveTo round-trip failed");
+                Assert(Directory.GetFiles(tmpDir, "*.tmp").Length == 0, "Atomic SaveTo leaked .tmp file");
+
+                // D. DiagnosticsLog.GetLastLines reads bounded tail cleanly on >64KB file (#23)
+                string bigLog = Path.Combine(tmpDir, "big.log");
+                using (var sw = new StreamWriter(bigLog, false, System.Text.Encoding.UTF8))
+                {
+                    for (int n = 0; n < 1500; n++)
+                        sw.WriteLine("LINE_" + n.ToString("D4") + "_" + new string('X', 60));
+                }
+                var log = new DiagnosticsLog(bigLog, 1024 * 1024);
+                string[] tail = log.GetLastLines(5);
+                Assert(tail.Length == 5 && tail[0].StartsWith("LINE_1495_") && tail[4].StartsWith("LINE_1499_"),
+                    "Bounded GetLastLines tail mismatch");
+            }
+            finally
+            {
+                try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
         private static int Main()
         {
             Console.WriteLine("=== Xiaomi G Pro 27i SelfTests (v1.3.1 — AMD + NVIDIA + Intel IGCL + ACM/HDR) ===");
@@ -1599,6 +1682,7 @@ namespace XiaomiDimming
             RunTest("26. Intel Elevated Startup Scheduled Task XML Generation & Round-Trip", TestStartupTaskXmlGeneration);
             RunTest("27. Windows HDR Detector Win32 ABI Layouts & Separate SDR/HDR Enforce Memory", TestHdrDetectorAbiAndSeparateEnforceMemory);
             RunTest("28. Win11 ACM vs HDR Classification & OSD-Off HDR<->SDR Backlight Recovery", TestWin11AcmAndHdrSdrOsdOffRecovery);
+            RunTest("29. Stage 2 Rollback Safety, Atomic Config & Bounded Log Tail", TestStage2RollbackAndStability);
 
             Console.WriteLine("------------------------------------------------------------");
             Console.WriteLine("Result: {0} passed, {1} failed", passed, failed);

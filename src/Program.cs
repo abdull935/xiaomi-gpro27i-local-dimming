@@ -182,7 +182,6 @@ namespace XiaomiDimming
         private readonly NotifyIcon trayIcon;
         private readonly ContextMenuStrip menu;
         private Font menuFont;
-        private Font boldFont;
         private float currentMenuFontPx = -1.0f;
         private float currentMenuUiScale = 1.0f;
 
@@ -217,7 +216,9 @@ namespace XiaomiDimming
         private readonly Icon iconUnknown;
 
         private readonly AppSettings settings;
+        private readonly object workerIdleLock = new object();
         private readonly ManualResetEventSlim workerIdleEvent = new ManualResetEventSlim(true);
+        private bool workerIdleDisposed = false;
         private readonly Stopwatch leftClickDebounceSw = Stopwatch.StartNew();
         private long lastLeftClickMs = -10000;
 
@@ -259,22 +260,26 @@ namespace XiaomiDimming
         }
 
         private bool hasTrimmedAfterWarmup = false;
-        private int idleTrimGen = 0;
+        private System.Threading.Timer idleTrimTimer;
 
         private void ScheduleIdleTrim(int delayMs)
         {
             if (isDisposing) return;
-            int gen = Interlocked.Increment(ref idleTrimGen);
-            Task.Run(() =>
+            try
             {
-                Thread.Sleep(delayMs);
-                if (!isDisposing &&
-                    Interlocked.CompareExchange(ref idleTrimGen, 0, 0) == gen &&
-                    Interlocked.CompareExchange(ref busyFlag, 0, 0) == 0)
-                {
-                    TrimWorkingSet();
-                }
-            });
+                // Single reusable timer resets its due-time on rapid hotkeys without spawning sleeping threads (#20).
+                if (idleTrimTimer == null)
+                    idleTrimTimer = new System.Threading.Timer(OnIdleTrimTimerTick, null, delayMs, Timeout.Infinite);
+                else
+                    idleTrimTimer.Change(delayMs, Timeout.Infinite);
+            }
+            catch { }
+        }
+
+        private void OnIdleTrimTimerTick(object state)
+        {
+            if (!isDisposing && Interlocked.CompareExchange(ref busyFlag, 0, 0) == 0)
+                TrimWorkingSet();
         }
         private bool lastKnownHdrState = false;
         private bool pendingPwmRecoveryOnSdr = false;
@@ -302,7 +307,6 @@ namespace XiaomiDimming
                 settings.HotkeyId, settings.EnforceMode, settings.LeftClick, settings.AllowUnknownFirmware));
 
             menuFont = CreatePreferredUiFont(12.0f, FontStyle.Regular);
-            boldFont = CreatePreferredUiFont(12.0f, FontStyle.Regular);
 
             // Crisp 64x64 anti-aliased tray icons matching the Linux GUI icon language
             iconHigh    = IconFactory.CreateStatusIcon(Color.FromArgb(38, 30, 18), Color.FromArgb(245, 166, 35), Color.FromArgb(255, 196, 61), true,  false);
@@ -330,12 +334,12 @@ namespace XiaomiDimming
             menu.Closing += OnMenuClosing;
             menu.Closed += delegate { TrimWorkingSet(); };
 
-            statusItem = MakeMenuItem("Checking...", boldFont, false, null);
+            statusItem = MakeMenuItem("Checking...", menuFont, false, null);
             statusItem.Tag = "dot:busy";
-            restartAdminItem = MakeMenuItem("Restart as Administrator", boldFont, true, (s, e) => RestartAsAdministrator());
+            restartAdminItem = MakeMenuItem("Restart as Administrator", menuFont, true, (s, e) => RestartAsAdministrator());
             restartAdminItem.Tag = "shield";
             restartAdminItem.Visible = false;
-            toggleItem = MakeMenuItem("Toggle (Off \u2194 High)", boldFont, true, (s, e) => TriggerToggle());
+            toggleItem = MakeMenuItem("Toggle (Off \u2194 High)", menuFont, true, (s, e) => TriggerToggle());
             toggleItem.Tag = "toggle";
 
             highItem = MakeRadioItem("High",   menuFont, (s, e) => TriggerSetMode(DimmingState.High));
@@ -439,7 +443,7 @@ namespace XiaomiDimming
 
             msgWindow = new MessageWindow();
             msgWindow.HotkeyPressed += TriggerToggle;
-            msgWindow.ExternalRefreshRequested += () => TriggerRefresh(false);
+            msgWindow.ExternalRefreshRequested += OnExternalRefreshRequested;
             msgWindow.DisplayPoweredOn += OnDisplayPoweredOn;
 
             ApplyMenuTheme();
@@ -763,9 +767,7 @@ namespace XiaomiDimming
             currentMenuUiScale = uiScale;
 
             var oldMenuFont = menuFont;
-            var oldBoldFont = boldFont;
             menuFont = CreatePreferredUiFont(targetFontPx, FontStyle.Regular);
-            boldFont = CreatePreferredUiFont(targetFontPx, FontStyle.Regular);
 
             int padV = (int)Math.Round(2.0f * uiScale);
             int padR = (int)Math.Round(10.0f * uiScale);
@@ -775,7 +777,6 @@ namespace XiaomiDimming
             menu.PerformLayout();
 
             if (oldMenuFont != null) oldMenuFont.Dispose();
-            if (oldBoldFont != null) oldBoldFont.Dispose();
         }
 
         private static void ApplyFontRecursive(ToolStrip strip, Font font, Padding itemPad, int sepHeight)
@@ -1152,11 +1153,44 @@ namespace XiaomiDimming
             RunWorkerAsync(WorkerAction.Toggle, settings.ToggleTarget, false, false, false, startedInHdr);
         }
 
+        private void OnExternalRefreshRequested()
+        {
+            // Reload SDR/HDR Enforce targets saved by CLI writes before refreshing UI (#33).
+            try
+            {
+                var latest = AppSettings.Load();
+                if (latest.DesiredModeSdr != DimmingState.Unknown)
+                    settings.DesiredModeSdr = latest.DesiredModeSdr;
+                if (latest.DesiredModeHdr != DimmingState.Unknown)
+                    settings.DesiredModeHdr = latest.DesiredModeHdr;
+            }
+            catch { }
+            TriggerRefresh(false);
+        }
+
         private void TriggerSetMode(DimmingState mode)
         {
             bool startedInHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
             lastKnownHdrState = startedInHdr;
             RunWorkerAsync(WorkerAction.SetMode, mode, false, false, false, startedInHdr);
+        }
+
+        private void SignalWorkerIdleSafe()
+        {
+            lock (workerIdleLock)
+            {
+                if (!workerIdleDisposed)
+                    workerIdleEvent.Set();
+            }
+        }
+
+        private void ResetWorkerIdleSafe()
+        {
+            lock (workerIdleLock)
+            {
+                if (!workerIdleDisposed)
+                    workerIdleEvent.Reset();
+            }
         }
 
         private void RunWorkerAsync(
@@ -1167,21 +1201,32 @@ namespace XiaomiDimming
 
             if (Interlocked.CompareExchange(ref busyFlag, 1, 0) != 0)
             {
-                // Queue one pending request (latest wins) so inputs and display-change refreshes are never lost
+                // Queue one pending request (latest wins), while preventing background Status refreshes
+                // from overwriting a user's queued Toggle/SetMode click or hotkey (#20).
                 lock (pendingLock)
                 {
-                    hasPending = true;
-                    pendingAction = action;
-                    pendingTarget = targetMode;
-                    pendingAllowEnforce = pendingAllowEnforce || allowEnforceOnMismatch;
-                    pendingIsEnforceApply = isEnforceApply;
-                    pendingStartedInHdr = startedInHdr;
+                    bool existingIsUserWrite = hasPending &&
+                        (pendingAction == WorkerAction.Toggle || pendingAction == WorkerAction.SetMode) &&
+                        !pendingIsEnforceApply;
+                    if (existingIsUserWrite && action == WorkerAction.Status)
+                    {
+                        pendingAllowEnforce = pendingAllowEnforce || allowEnforceOnMismatch;
+                    }
+                    else
+                    {
+                        hasPending = true;
+                        pendingAction = action;
+                        pendingTarget = targetMode;
+                        pendingAllowEnforce = pendingAllowEnforce || allowEnforceOnMismatch;
+                        pendingIsEnforceApply = isEnforceApply;
+                        pendingStartedInHdr = startedInHdr;
+                    }
                 }
                 return;
             }
 
             silentBusy = isSilent;
-            workerIdleEvent.Reset();
+            ResetWorkerIdleSafe();
             if (!isSilent) SyncUi();
 
             var t = new Thread(delegate()
@@ -1200,17 +1245,29 @@ namespace XiaomiDimming
                 }
                 finally
                 {
-                    Interlocked.Exchange(ref busyFlag, 0);
                     silentBusy = false;
-                    workerIdleEvent.Set();
+                    SignalWorkerIdleSafe();
 
-                    if (!isDisposing)
+                    if (isDisposing)
                     {
-                        uiSync.Post(_ => OnOperationCompleted(action, res, allowEnforceOnMismatch, isEnforceApply, startedInHdr), null);
+                        Interlocked.Exchange(ref busyFlag, 0);
+                    }
+                    else
+                    {
+                        // Keep busyFlag == 1 until UI thread enters OnOperationCompleted to eliminate
+                        // concurrent worker overlap before state update & pending-queue drain (#20).
+                        try
+                        {
+                            uiSync.Post(_ => OnOperationCompleted(action, res, allowEnforceOnMismatch, isEnforceApply, startedInHdr), null);
+                        }
+                        catch
+                        {
+                            Interlocked.Exchange(ref busyFlag, 0);
+                        }
                     }
                 }
             });
-            t.IsBackground = false;
+            t.IsBackground = true; // Never keep process alive as a headless zombie after Exit (#19).
             t.Name = "XiaomiDdcWorker";
             t.Start();
         }
@@ -1219,7 +1276,11 @@ namespace XiaomiDimming
             WorkerAction action, OperationResult res, bool allowEnforceOnMismatch,
             bool isEnforceApply, bool startedInHdr)
         {
-            if (isDisposing || res == null) return;
+            if (isDisposing || res == null)
+            {
+                Interlocked.Exchange(ref busyFlag, 0);
+                return;
+            }
 
             lastResult = res;
             if (res.GateResult != null) lastGate = res.GateResult;
@@ -1255,10 +1316,27 @@ namespace XiaomiDimming
                 else if (action == WorkerAction.Status)
                 {
                     bool hadPendingBrightnessResync = pendingBrightnessResyncOnHdrChange;
+                    bool hadExitedHdrToSdr = pendingPwmRecoveryOnSdr;
                     if (allowEnforceOnMismatch)
                     {
                         if (!isHdr) pendingPwmRecoveryOnSdr = false;
                         pendingBrightnessResyncOnHdrChange = false;
+                    }
+
+                    // If the monitor returned from HDR -> SDR already in LD-On (High/Medium/Low),
+                    // its OSD Local Dimming is natively ON (an OSD-Off monitor always resets to Off on HDR->SDR).
+                    // Clear any stale pwm_handoff.flag immediately with 0 extra DDC reads so future Off calls
+                    // never clear RIU 0x042C bit 2 on an OSD-On monitor.
+                    if (allowEnforceOnMismatch &&
+                        hadExitedHdrToSdr &&
+                        !isHdr &&
+                        res.State != DimmingState.Off &&
+                        res.State != DimmingState.Unknown &&
+                        XiaomiMonitorController.HasActivePwmHandoff())
+                    {
+                        XiaomiMonitorController.ClearPwmHandoffIfNativeOsdOn();
+                        XiaomiMonitorController.Log.Info(
+                            "OSD-Off backlight handoff: cleared stale pwm_handoff.flag (monitor returned to SDR with native OSD LD On).");
                     }
 
                     DimmingState desiredForRange = settings.GetDesiredMode(isHdr);
@@ -1358,6 +1436,9 @@ namespace XiaomiDimming
                         ToolTipIcon.Warning);
                 }
             }
+
+            // Release busyFlag now on the UI thread immediately before draining any queued/follow-up op (#20).
+            Interlocked.Exchange(ref busyFlag, 0);
 
             // Drain any queued request (user input takes priority over one-shot enforce)
             WorkerAction nextAction = WorkerAction.Status;
@@ -1530,13 +1611,8 @@ namespace XiaomiDimming
                 trayIcon.Text = "Xiaomi G Pro 27i: Finishing...";
                 XiaomiMonitorController.Log.Info("Exit requested while operation in flight; waiting up to " + SAFE_EXIT_WAIT_MS + "ms.");
 
-                var sw = Stopwatch.StartNew();
-                while (!workerIdleEvent.IsSet && sw.ElapsedMilliseconds < SAFE_EXIT_WAIT_MS)
-                {
-                    Application.DoEvents();
-                    workerIdleEvent.Wait(50);
-                }
-                if (!workerIdleEvent.IsSet)
+                // Wait directly without Application.DoEvents() to prevent re-entrant UI callbacks during teardown (#19).
+                if (!workerIdleEvent.Wait(SAFE_EXIT_WAIT_MS))
                     XiaomiMonitorController.Log.Warn("Timed out waiting for in-flight operation during exit.");
             }
 
@@ -1576,7 +1652,15 @@ namespace XiaomiDimming
         private void OnDisplaySettingsChanged(object sender, EventArgs e)
         {
             if (isDisposing) return;
-            uiSync.Post(_ => { currentMenuFontPx = -1.0f; }, null);
+            // Marshal all state reads/writes strictly onto the UI thread to avoid data races (#20).
+            try { uiSync.Post(_ => HandleDisplaySettingsChangedOnUi(), null); }
+            catch { }
+        }
+
+        private void HandleDisplaySettingsChangedOnUi()
+        {
+            if (isDisposing) return;
+            currentMenuFontPx = -1.0f;
             bool nowHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
             bool hdrChanged = (lastKnownHdrState != nowHdr);
             bool exitedHdrToSdr = lastKnownHdrState && !nowHdr;
@@ -1590,9 +1674,11 @@ namespace XiaomiDimming
 
             if (!settings.EnforceMode)
             {
-                // Coalesce multi-burst DisplaySettingsChanged events on HDR -> SDR so OSD-Off Global-PWM
-                // recovery always runs cleanly once, while normal SDR game launches send 0 ms I2C traffic.
-                if (pendingPwmRecoveryOnSdr && !nowHdr && hasPwmHandoff)
+                // Coalesce multi-burst DisplaySettingsChanged events on BOTH HDR -> SDR (Global-PWM recovery)
+                // and SDR -> HDR (SC2E_4B = 0xFF brightness resync, #21) while OSD-Off handoff is active.
+                // Normal SDR game launches send 0 ms I2C traffic.
+                if (hasPwmHandoff &&
+                    ((pendingPwmRecoveryOnSdr && !nowHdr) || (pendingBrightnessResyncOnHdrChange && nowHdr)))
                 {
                     ScheduleEnforceRefresh("DisplaySettingsChanged", 1500);
                     return;
@@ -1610,20 +1696,29 @@ namespace XiaomiDimming
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             SystemEvents.SessionSwitch -= OnSessionSwitch;
+            if (idleTrimTimer != null)
+            {
+                try { idleTrimTimer.Dispose(); } catch { }
+                idleTrimTimer = null;
+            }
             MessageWindow.UnregisterHotKey(msgWindow.Handle, HOTKEY_ID);
             msgWindow.Dispose();
             trayIcon.Visible = false;
             trayIcon.Dispose();
             menu.Dispose();
             menuFont.Dispose();
-            boldFont.Dispose();
             iconHigh.Dispose();
             iconMed.Dispose();
             iconOff.Dispose();
             iconBusy.Dispose();
             iconUnknown.Dispose();
-            workerIdleEvent.Dispose();
-            XiaomiMonitorController.Shutdown();
+            lock (workerIdleLock)
+            {
+                workerIdleDisposed = true;
+                workerIdleEvent.Dispose();
+            }
+            // Non-blocking shutdown prevents UI deadlock if a hung DDC worker still holds SessionManager.sync (#19).
+            XiaomiMonitorController.ShutdownNonBlocking(1000);
             base.ExitThreadCore();
         }
     }
