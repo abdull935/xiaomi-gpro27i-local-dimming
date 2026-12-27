@@ -1,6 +1,6 @@
 # Xiaomi G Pro 27i DDC/CI Protocol Reference (`SC2E` Engine)
 
-This document records the wire protocol, hardware quirks, and safety mechanisms implemented in `src/Protocol.cs` and `src/MonitorBackend.cs` for the **Xiaomi Mini LED Gaming Monitor G Pro 27i** (`P27QBA-RGPGL`, EDID `XMI27B2`, firmware `1.0.0.7`) and **Redmi G Pro 27 CN** (EDID `XMIB015`, firmware `1.0.19`), both using the MediaTek/MStar `MT9800` / `MST9U5` scaler.
+This document records the wire protocol, hardware quirks, and safety mechanisms implemented in `src/Protocol.cs` and `src/MonitorBackend.cs` (and mirrored in `linux/xiaomi_dimming/`) for the **Xiaomi Mini LED Gaming Monitor G Pro 27i** (`P27QBA-RGPGL`, EDID `XMI27B2`, firmware `1.0.0.7`) and **Redmi G Pro 27 CN** (EDID `XMIB015`, firmware `1.0.12` / `1.0.19`), both using the MediaTek/MStar `MT9800` / `MST9U5` scaler.
 
 ---
 
@@ -100,7 +100,7 @@ Live 200-status stress testing at 180Hz uncovered a ~1-in-1,400 firmware race: `
 | `0x2E80003E` | LD Param2 | `0x0F` (bits 3:0) | `0x00` | `0x01` | `0x06` | `0x08` |
 | `0x2E800087` | LD Floor 1 | `0xFF` | `0xF5` | `0xF5` | `0x00` | `0x00` |
 | `0x2E800049` | LD Floor 2 | `0xFF` | `0xF5` | `0xF5` | `0x00` | `0x00` |
-| `0x2E80004B` | LD Global Strength | `0x10..0xFF` | — | LUT(`VCP 0x10`) | LUT(`VCP 0x10`) | LUT(`VCP 0x10`) |
+| `0x2E80004B` | LD Global Strength | `0x10..0xFF` | — | LUT(`VCP 0x10`) / `0xFF` (HDR) | LUT(`VCP 0x10`) / `0xFF` (HDR) | LUT(`VCP 0x10`) / `0xFF` (HDR) |
 | `0x0000042C` | Backlight Mode GPIO (direct RIU) | `0x04` (bit 2) | `0` (if entered from OSD-Off) | `1` (LD-SPI) | `1` (LD-SPI) | `1` (LD-SPI) |
 
-Note: Firmware's internal `SetLocalDimming()` enum is non-linear (`0 = Off`, `2 = Low`, `1 = Medium`, `3 = High`), which is why Low keeps Floors at `0xF5` while Medium and High set Floors to `0x00`. When monitor OSD Local Dimming is Off (`0x042C bit 2 = 0`), the app syncs `SC2E_4B` to the firmware's 11-point brightness LUT before setting `0x042C bit 2 = 1`, and restores `bit 2 = 0` when returning to Off. When OSD Local Dimming is already On (`bit 2 = 1`), neither `SC2E_4B` nor `0x042C` is modified.
+Note: Firmware's internal `SetLocalDimming()` enum is non-linear (`0 = Off`, `2 = Low`, `1 = Medium`, `3 = High`), which is why Low keeps Floors at `0xF5` while Medium and High set Floors to `0x00`. When monitor OSD Local Dimming is Off (`0x042C bit 2 = 0`), the app syncs `SC2E_4B` to the firmware's 11-point brightness LUT in SDR — or **`0xFF` (100% peak brightness) in HDR** — before setting `0x042C bit 2 = 1`, and restores `bit 2 = 0` when returning to Off. When OSD Local Dimming is already On (`bit 2 = 1`), neither `SC2E_4B` nor `0x042C` is modified.

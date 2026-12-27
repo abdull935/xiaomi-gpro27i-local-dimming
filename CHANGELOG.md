@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.2] - 2026-12-28
+
+### Security Hardening, Windows 4K/Multi-DPI Menu Fix, Redmi `1.0.12` Support, Manual Update Check & Linux Wayland Fixes
+- **Windows security hardening:**
+  - Elevated Intel auto-start (`XiaomiDimmingAutoStart`) now installs a locked copy to `C:\Program Files\XiaomiDimming\XiaomiDimming.exe` and registers the logon task in-memory via the Windows Task Scheduler COM API (no temporary XML files in `%TEMP%` and no unsupervised rewriting of elevated tasks to user-writable folders).
+  - Hardened cross-privilege DDC bus and single-instance mutex ACLs (current user + Administrators) and enabled UIPI message delivery so non-elevated CLI calls refresh an elevated tray cleanly.
+- **Fixed Windows 4K / 1440p / 1080p mixed-DPI menu layout:** Replaced stale WinForms check-margin/DPI math with explicit monitor-DPI layout sizing so the tray menu and submenus never blow up or overlap when disconnecting a 4K TV or switching primary displays.
+- **Official Redmi G Pro 27 CN (`XMIB015`) firmware `1.0.12` support (Issue #8):** Verified byte-for-byte compatibility with `1.0.19` and updated the verified profile label to `Redmi G Pro 27 1.0.12 / 1.0.19` across Windows, Linux, diagnostics, and docs.
+- **Cleaner HDMI -> DisplayPort wake & input switching (Windows):** Suppressed false-alarm "Firmware not verified" Safety Notice popups during automated background Enforce retries on already-verified monitors, and added a single-shot cancelable 2-second retry when post-wake status catches the monitor mid-input-switch (`State=Unknown`) instead of writing into a waking scaler.
+- **Windows tray polish & stability:**
+  - Added **Toggle Target: Low** alongside High and Medium (`Settings ▸ Toggle Target ▸`), matching Linux.
+  - Added on-demand **Settings ▸ Check for Updates...** (strictly manual — zero automatic or background network requests, hard-pinned to official GitHub Releases).
+  - Fixed rollback bit-preservation, atomic config saves, bounded diagnostics tail reads, non-blocking graceful exit, reusable idle-trim timer, CLI-to-Enforce target syncing, and Enforce-OFF SDR -> HDR brightness resync.
+- **Linux Wayland HDR, lifecycle & tray fixes:**
+  - Fixed KDE Plasma 6.3+ Wayland HDR detection (`wp_color_manager_v1` luminance headroom + `kde_output_device_v2` fallback without dual binding), thread-safe Wayland state, and NVIDIA connector matching.
+  - Matched Windows `desired_mode_hdr` default (`Unknown`), fixed safe `state.json` clearing (only when hardware confirms Global PWM), fixed X11 SDR detection, and prevented CLI `--target` from overwriting saved config.
+  - Fixed KDE tray radio-button checkmark sync, added **Toggle Target: Low**, attached D-Bus wake listeners on Qt/Tk backends, reaped dialog child processes (0 zombies), escaped `.desktop` `Exec=` paths cleanly, hardened runtime directory creation (no `/tmp` fallback), and restricted explicit `--bus` to display I2C adapters only.
+- **63 automated safety tests:** 30 Windows SelfTests + 33 Linux unit tests.
+
 ## [1.3.1] - 2026-12-21
 
 ### Fix Windows 11 ACM/HDR Detection, OSD-Off Brightness, Mixed-DPI Scaling & Linux Enforce Mode

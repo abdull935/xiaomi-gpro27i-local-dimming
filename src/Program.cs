@@ -205,6 +205,7 @@ namespace XiaomiDimming
         private readonly ToolStripMenuItem startupItem;
         private readonly ToolStripMenuItem refreshItem;
         private readonly ToolStripMenuItem copyDiagItem;
+        private readonly ToolStripMenuItem checkUpdatesItem;
         private readonly ToolStripMenuItem customHotkeyItem;
         private readonly ToolStripMenuItem restartAdminItem;
         private readonly ToolStripMenuItem exitItem;
@@ -335,6 +336,7 @@ namespace XiaomiDimming
         private bool cachedStartupEnabled = false;
         private bool allowMenuCloseOnClick = false;
         private int busyFlag = 0;
+        private int updateCheckInFlight = 0;
         private volatile bool silentBusy = false;
         private int eventRefreshGen = 0;
         private volatile bool isDisposing = false;
@@ -445,6 +447,7 @@ namespace XiaomiDimming
             refreshItem.Tag = "refresh";
             copyDiagItem = MakeMenuItem("Copy Diagnostics",   menuFont, true, (s, e) => CopyDiagnosticsToClipboard());
             copyDiagItem.Tag = "copy";
+            checkUpdatesItem = MakeMenuItem("Check for Updates...", menuFont, true, (s, e) => TriggerCheckForUpdates());
             exitItem     = MakeMenuItem("Exit",               menuFont, true, (s, e) => RequestGracefulExit());
             exitItem.Tag = "exit";
             exitItem.Margin = new Padding(0, 0, 0, 1);
@@ -462,6 +465,7 @@ namespace XiaomiDimming
             settingsParent.DropDownItems.Add(MakeMenuSeparator());
             settingsParent.DropDownItems.Add(refreshItem);
             settingsParent.DropDownItems.Add(copyDiagItem);
+            settingsParent.DropDownItems.Add(checkUpdatesItem);
 
             menu.Items.Add(statusItem);
             menu.Items.Add(restartAdminItem);
@@ -1246,6 +1250,82 @@ namespace XiaomiDimming
             {
                 XiaomiMonitorController.Log.Error("Failed to copy diagnostics: " + ex.Message);
             }
+        }
+
+        private void TriggerCheckForUpdates()
+        {
+            if (isDisposing) return;
+            CloseMenuExplicitly();
+
+            if (Interlocked.CompareExchange(ref updateCheckInFlight, 1, 0) != 0)
+                return;
+
+            Version currentVersion = UpdateChecker.GetCurrentAppVersion();
+            ThreadPool.QueueUserWorkItem(delegate(object _)
+            {
+                UpdateCheckResult res = UpdateChecker.CheckLatestRelease(currentVersion);
+                if (isDisposing)
+                {
+                    Interlocked.Exchange(ref updateCheckInFlight, 0);
+                    return;
+                }
+                try
+                {
+                    uiSync.Post(delegate(object __)
+                    {
+                        try
+                        {
+                            if (!isDisposing)
+                                ShowUpdateCheckResult(res);
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref updateCheckInFlight, 0);
+                        }
+                    }, null);
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref updateCheckInFlight, 0);
+                }
+            });
+        }
+
+        private void ShowUpdateCheckResult(UpdateCheckResult res)
+        {
+            if (isDisposing || res == null) return;
+
+            if (!res.Success)
+            {
+                DialogResult errChoice = MessageBox.Show(
+                    "Could not check for updates right now. Open the GitHub releases page manually?",
+                    "Xiaomi G Pro 27i \u2014 Update Check",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (errChoice == DialogResult.Yes)
+                    UpdateChecker.OpenReleasePage(UpdateChecker.OfficialReleasesUrl);
+                return;
+            }
+
+            if (res.UpdateAvailable)
+            {
+                DialogResult choice = MessageBox.Show(
+                    string.Format(
+                        "A new version (v{0}) is available (current: v{1}).\n\nOpen the GitHub release page to download it?",
+                        res.LatestVersionText, res.CurrentVersionText),
+                    "Xiaomi G Pro 27i \u2014 Update Available",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Information);
+                if (choice == DialogResult.Yes)
+                    UpdateChecker.OpenReleasePage(res.ReleaseUrl);
+                return;
+            }
+
+            MessageBox.Show(
+                string.Format("You are running the latest version (v{0}).", res.CurrentVersionText),
+                "Xiaomi G Pro 27i \u2014 Up to Date",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
         }
 
         private void TriggerRefresh(bool allowEnforceOnMismatch)

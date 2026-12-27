@@ -1656,9 +1656,58 @@ namespace XiaomiDimming
             }
         }
 
+        // =====================================================================
+        // Test 30: UpdateChecker Offline JSON, SemVer & URL Allowlist Safety
+        // =====================================================================
+        private static void TestUpdateCheckerOffline()
+        {
+            // A. Semantic version parsing & strict comparison (zero live network calls)
+            Version v;
+            Assert(UpdateChecker.TryParseSemanticVersion("v1.3.10", out v) && v == new Version(1, 3, 10, 0), "Parse v1.3.10");
+            Assert(UpdateChecker.TryParseSemanticVersion("1.3.2", out v) && v == new Version(1, 3, 2, 0), "Parse 1.3.2");
+            Assert(UpdateChecker.TryParseSemanticVersion("v1.3.2-rc1", out v) && v == new Version(1, 3, 2, 0), "Parse v1.3.2-rc1");
+            Assert(UpdateChecker.TryParseSemanticVersion("V2.0", out v) && v == new Version(2, 0, 0, 0), "Parse V2.0");
+            Assert(!UpdateChecker.TryParseSemanticVersion("", out v), "Reject empty version");
+            Assert(!UpdateChecker.TryParseSemanticVersion("not-a-version", out v), "Reject non-numeric version");
+
+            Version cur = new Version(1, 3, 2, 0);
+            Assert(UpdateChecker.IsNewerVersion(new Version(1, 3, 10, 0), cur), "1.3.10 > 1.3.2");
+            Assert(!UpdateChecker.IsNewerVersion(new Version(1, 3, 1, 0), cur), "1.3.1 must not be newer than 1.3.2");
+            Assert(!UpdateChecker.IsNewerVersion(new Version(1, 3, 2, 0), cur), "1.3.2 == 1.3.2 must not be newer");
+
+            // B. Top-level JSON extraction ignores nested/body spoofed keys
+            string fakeUpdateJson =
+                "{\"body\":\"fake \\\"tag_name\\\": \\\"v9.9.9\\\"\",\"author\":{\"tag_name\":\"v8.8.8\"}," +
+                "\"tag_name\":\"v1.3.10\",\"html_url\":\"https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/v1.3.10\"}";
+            UpdateCheckResult newerRes = UpdateChecker.ParseLatestReleaseResponse(fakeUpdateJson, cur);
+            Assert(newerRes.Success && newerRes.UpdateAvailable, "1.3.10 JSON must report update available");
+            Assert(newerRes.LatestVersionText == "1.3.10" && newerRes.CurrentVersionText == "1.3.2", "Version texts mismatch");
+            Assert(newerRes.ReleaseUrl == "https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/v1.3.10", "Trusted tag URL preserved");
+
+            string olderJson = "{\"tag_name\":\"v1.3.1\",\"html_url\":\"https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/v1.3.1\"}";
+            UpdateCheckResult olderRes = UpdateChecker.ParseLatestReleaseResponse(olderJson, cur);
+            Assert(olderRes.Success && !olderRes.UpdateAvailable, "1.3.1 against 1.3.2 must report up to date");
+
+            string sameRcJson = "{\"tag_name\":\"v1.3.2-rc1\",\"html_url\":\"https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/v1.3.2-rc1\"}";
+            UpdateCheckResult sameRcRes = UpdateChecker.ParseLatestReleaseResponse(sameRcJson, cur);
+            Assert(sameRcRes.Success && !sameRcRes.UpdateAvailable, "v1.3.2-rc1 against 1.3.2 must not report newer");
+
+            // C. Hard URL allowlist rejects non-GitHub, wrong-repo, file://, traversal, and whitespace URLs
+            string evilJson = "{\"tag_name\":\"v1.4.0\",\"html_url\":\"https://evil.example/download.exe\"}";
+            UpdateCheckResult evilRes = UpdateChecker.ParseLatestReleaseResponse(evilJson, cur);
+            Assert(evilRes.Success && evilRes.UpdateAvailable, "Evil URL test should still parse tag");
+            Assert(evilRes.ReleaseUrl == UpdateChecker.OfficialReleasesUrl, "Non-GitHub html_url MUST fall back to official releases URL");
+
+            Assert(UpdateChecker.ResolveSafeReleaseUrl("https://github.com/other/repo/releases/tag/v9.9.9") == UpdateChecker.OfficialReleasesUrl, "Reject other repo");
+            Assert(UpdateChecker.ResolveSafeReleaseUrl("file:///C:/Windows/System32/cmd.exe") == UpdateChecker.OfficialReleasesUrl, "Reject file:// URL");
+            Assert(UpdateChecker.ResolveSafeReleaseUrl("https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/v1.4.0?redir=evil") == UpdateChecker.OfficialReleasesUrl, "Reject query params");
+            Assert(UpdateChecker.ResolveSafeReleaseUrl("https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/v1.4.0 bad") == UpdateChecker.OfficialReleasesUrl, "Reject whitespace");
+            Assert(UpdateChecker.ResolveSafeReleaseUrl("https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/../../other") == UpdateChecker.OfficialReleasesUrl, "Reject path traversal");
+        }
+
         private static int Main()
         {
-            Console.WriteLine("=== Xiaomi G Pro 27i SelfTests (v1.3.1 — AMD + NVIDIA + Intel IGCL + ACM/HDR) ===");
+            Console.WriteLine("=== Xiaomi G Pro 27i SelfTests (v1.3.2 — AMD + NVIDIA + Intel IGCL + ACM/HDR) ===");
             RunTest("1. Verified Wire Frame & Checksum Vectors (§1.1)", TestFrameVectors);
             RunTest("2. DdcCommandPolicy Allowlist & Write Mask Enforcement (§1.2/1.3)", TestCommandPolicy);
             RunTest("3. H1 Regression: Old Unbound Fails vs 100k Bound Reads = 0 Stale (§3.1)", TestH1Regression);
@@ -1688,6 +1737,7 @@ namespace XiaomiDimming
             RunTest("27. Windows HDR Detector Win32 ABI Layouts & Separate SDR/HDR Enforce Memory", TestHdrDetectorAbiAndSeparateEnforceMemory);
             RunTest("28. Win11 ACM vs HDR Classification & OSD-Off HDR<->SDR Backlight Recovery", TestWin11AcmAndHdrSdrOsdOffRecovery);
             RunTest("29. Stage 2 Rollback Safety, Atomic Config & Bounded Log Tail", TestStage2RollbackAndStability);
+            RunTest("30. UpdateChecker Offline JSON, SemVer & URL Allowlist Safety", TestUpdateCheckerOffline);
 
             Console.WriteLine("------------------------------------------------------------");
             Console.WriteLine("Result: {0} passed, {1} failed", passed, failed);

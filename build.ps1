@@ -24,6 +24,7 @@ Write-Host "Building XiaomiDimming.exe (x64 winexe, /warn:4 /warnaserror)..."
     "$root\src\DiagnosticsLog.cs" `
     "$root\src\MonitorBackend.cs" `
     "$root\src\CliRunner.cs" `
+    "$root\src\UpdateChecker.cs" `
     "$root\src\ThemeAndControls.cs" `
     "$root\src\Program.cs"
 
@@ -37,6 +38,7 @@ Write-Host "Building SelfTests.exe (x64, /define:SELFTEST /warn:4 /warnaserror).
     "$root\src\DiagnosticsLog.cs" `
     "$root\src\MonitorBackend.cs" `
     "$root\src\CliRunner.cs" `
+    "$root\src\UpdateChecker.cs" `
     "$root\tests\FakeMonitor.cs" `
     "$root\tests\SelfTests.cs"
 

@@ -1,6 +1,6 @@
 # Security & Hardware Safety Model
 
-> **Honest disclosure:** This project was **self-reviewed** (not audited by an independent third-party security firm). All source code is plain C# in [`src/`](src/) so you can inspect every line and compile it yourself.
+> **Honest disclosure:** This project was **self-reviewed** (not audited by an independent third-party security firm). All source code is plain C# in [`src/`](src/) (Windows) and plain Python 3 in [`linux/`](linux/) (Linux) so you can inspect every line and build it yourself.
 
 ---
 
@@ -66,10 +66,11 @@ Every outgoing I2C address and DDC/CI payload passes through `DdcCommandPolicy` 
 
 - **No kernel drivers:** Pure user-mode .NET Framework 4.8 x64 binary (`XiaomiDimming.exe`, `asInvoker` / `uiAccess="false"`) and pure Python 3 Linux bundles. Zero `.sys` drivers (no `WinRing0.sys`).
 - **No process injection or input hooks:** Zero `OpenProcess`, `ReadProcessMemory`, `WriteProcessMemory`, `SetWindowsHookEx`, or screen overlays. Uses standard OS-managed `RegisterHotKey` and read-only `user32.dll` DisplayConfig HDR queries.
-- **No network access:** Zero HTTP/socket calls, zero telemetry, zero auto-updater.
+- **Zero automatic or background network traffic:** The app never contacts the internet on startup, never runs background update timers, never sends telemetry, and never auto-downloads or executes binaries. The Windows tray menu provides a strictly manual **Settings ▸ Check for Updates...** button that performs a single on-demand HTTPS GET to `https://api.github.com/repos/abdull935/xiaomi-gpro27i-local-dimming/releases/latest` (TLS 1.2, 8 s timeout) and only opens the hardcoded official GitHub Releases page in your browser if you click **Yes**.
 - **Anti-DLL Hijacking:** `atiadlxx.dll`, `nvapi64.dll`, and `ControlLib.dll` are loaded exclusively via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` (`0x800`), so a malicious DLL placed next to the `.exe` in `Downloads` is ignored.
-- **Intel IGCL Elevation Scope:** Intel's Windows driver (`ControlLib.dll`) enforces Administrator privileges for raw I2C writes; `app.manifest` stays `asInvoker` so AMD and NVIDIA users never run elevated, while Intel users opt in via 1-click **Restart as Administrator** and a standard Windows Task Scheduler logon task (`XiaomiDimmingAutoStart`) when **Start with Windows** is checked.
-- **Deterministic Releases & CI:** Windows and Linux release binaries (`XiaomiDimming.exe`, `xiaomi-dimming-linux`, `xiaomi-dimming-linux-gui`) are verified by dual clean builds with identical SHA-256 digests in GitHub Actions, with least-privilege permissions and build provenance attestation.
+- **Intel IGCL Elevation Scope:** Intel's Windows driver (`ControlLib.dll`) enforces Administrator privileges for raw I2C writes; `app.manifest` stays `asInvoker` so AMD and NVIDIA users never run elevated. When an elevated Intel user ticks **Start with Windows**, the app copies itself to the admin-protected path `C:\Program Files\XiaomiDimming\XiaomiDimming.exe` (rejecting reparse points and user-writable folders) and registers the logon task (`XiaomiDimmingAutoStart`) in-memory via the Windows Task Scheduler COM API (`Schedule.Service`) with zero temporary XML files on disk.
+- **Linux Runtime & I2C Safety:** Linux lock/state files stay inside `XDG_RUNTIME_DIR` or `~/.cache/xiaomi-dimming/run` (`0700`, symlink-checked, never `/tmp`), and explicit `--bus /dev/i2c-N` refuses non-display SMBus/SPD buses before probing.
+- **Deterministic Releases & CI:** Windows and Linux release binaries (`XiaomiDimming.exe`, `xiaomi-dimming-linux`, `xiaomi-dimming-linux-gui`) are verified by dual clean builds with identical SHA-256 digests in GitHub Actions, with least-privilege permissions, **63 automated safety tests** (30 Windows + 33 Linux), and build provenance attestation.
 
 > **Anti-cheat note:** Anti-cheat vendors control their own detection policies and can flag any third-party tool at any time. Use at your own discretion.
 
