@@ -322,19 +322,18 @@ namespace XiaomiDimming
             float monitorScale = monitorDpi / 96.0f;
 
             Screen scr = Screen.FromPoint(screenPt);
-            int logicalW = scr != null ? scr.Bounds.Width : 1920;
-            int physicalW = (int)Math.Round(logicalW * monitorScale);
+            int screenW = scr != null ? scr.Bounds.Width : 1920;
+            // Under PerMonitorV2, Screen.Bounds.Width is already physical pixels on 4K (3840),
+            // whereas under System-DPI fallback it is logical pixels; check both safely.
+            int physicalW = (screenW >= 3200) ? screenW : (int)Math.Round(screenW * monitorScale);
 
-            // On 1080p/1440p: keep exact crisp 12.0px (= 9.0pt @ 96 DPI). On 4K (>=3200px physical): mild boost.
-            float uhdBoost = 1.0f;
-            if (physicalW >= 3200)
-            {
-                uhdBoost = (monitorScale < 1.4f) ? 1.25f : 1.12f;
-            }
+            // Match native Windows DPI scaling 1:1 (100%=12px, 150%=18px, 200%=24px, 250%=30px, 300%=36px).
+            // Only apply a mild readability boost if someone runs 4K at unscaled 100%-125%.
+            float uhdBoost = (physicalW >= 3200 && monitorScale <= 1.25f) ? 1.15f : 1.0f;
 
             uiScale = monitorScale * uhdBoost;
             if (uiScale < 1.0f) uiScale = 1.0f;
-            if (uiScale > 2.5f) uiScale = 2.5f;
+            if (uiScale > 3.5f) uiScale = 3.5f;
             fontPx = 12.0f * uiScale;
         }
     }
@@ -357,10 +356,13 @@ namespace XiaomiDimming
             RoundedEdges = false;
         }
 
-        private float EffectiveScale(Graphics g)
+        private float EffectiveScale()
         {
-            float dpiScale = Math.Max(1.0f, g.DpiX / 96.0f);
-            return Math.Max(dpiScale, uiScale);
+            // Strictly use the active monitor's uiScale computed via GetDpiForMonitor.
+            // NEVER use Graphics.DpiX here: in .NET 4.8 WinForms, g.DpiX stays permanently
+            // stuck at the boot primary display's DPI (e.g. 250%-300% from a 4K TV) even
+            // after unplugging it and moving to a 100% 1080p/1440p monitor.
+            return uiScale;
         }
 
         protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
@@ -383,8 +385,8 @@ namespace XiaomiDimming
 
         private static float GetVisualCenterY(int itemHeight)
         {
-            // Matches the exact center of the hover pill drawn at y=1, height=itemHeight-3
-            return 1f + (itemHeight - 3f) / 2f;
+            // Exact center of the hover pill drawn at y=vPad, height=itemHeight-(2*vPad+1)
+            return (itemHeight - 1f) / 2f;
         }
 
         protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
@@ -392,22 +394,24 @@ namespace XiaomiDimming
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
-            int inset = 5;
+            float scale = EffectiveScale();
+            int inset = (int)Math.Round(5.0f * scale);
             int localLeft = (e.ToolStrip != null)
                 ? Math.Max(1, inset - e.Item.Bounds.Left)
                 : inset;
-            int localRight = (e.ToolStrip != null)
-                ? Math.Min(e.Item.Width - 1, (e.ToolStrip.Width - 1 - inset) - e.Item.Bounds.Left)
+            var owner = e.Item != null ? e.Item.Owner : null;
+            int localRight = (owner != null)
+                ? Math.Min(e.Item.Width - 1, (owner.Width - 1 - inset) - e.Item.Bounds.Left)
                 : (e.Item.Width - inset);
 
-            // Exact 1px top & bottom margin inside item bounds so hover pill is mathematically centered
-            var rect = new RectangleF(localLeft, 1f, Math.Max(4, localRight - localLeft), Math.Max(4, e.Item.Height - 3));
+            int vPad = Math.Max(1, (int)Math.Round(1.0f * scale));
+            var rect = new RectangleF(localLeft, vPad, Math.Max(4, localRight - localLeft), Math.Max(4, e.Item.Height - (vPad * 2 + 1)));
             if (e.Item.Selected && e.Item.Enabled)
             {
                 Color bgCol = e.Item.Pressed ? palette.MenuPressedBg : palette.MenuHoverBg;
-                using (var path = GdiHelpers.CreateRoundedRect(rect, 4.5f))
+                using (var path = GdiHelpers.CreateRoundedRect(rect, 4.5f * scale))
                 using (var b = new SolidBrush(bgCol))
-                using (var border = new Pen(palette.MenuHoverBorder, 1f))
+                using (var border = new Pen(palette.MenuHoverBorder, Math.Max(1f, scale * 0.75f)))
                 {
                     g.FillPath(b, path);
                     g.DrawPath(border, path);
@@ -417,26 +421,26 @@ namespace XiaomiDimming
             var mi = e.Item as ToolStripMenuItem;
             if (mi != null)
             {
+                float glyphCx = localLeft + 11.5f * scale;
                 string kind = mi.Tag as string;
                 if (kind == "radio")
                 {
-                    DrawRadioIndicator(g, e.Item.Height, mi.Checked, mi.Enabled);
+                    DrawRadioIndicator(g, e.Item.Height, glyphCx, mi.Checked, mi.Enabled);
                 }
                 else if (kind == "check")
                 {
-                    DrawCheckIndicator(g, e.Item.Height, mi.Checked, mi.Enabled);
+                    DrawCheckIndicator(g, e.Item.Height, glyphCx, mi.Checked, mi.Enabled);
                 }
                 else if (!string.IsNullOrEmpty(kind))
                 {
-                    DrawLeadingGlyph(g, e.Item.Height, kind, mi.Selected && mi.Enabled, mi.Enabled);
+                    DrawLeadingGlyph(g, e.Item.Height, glyphCx, kind, mi.Selected && mi.Enabled, mi.Enabled);
                 }
             }
         }
 
-        private void DrawLeadingGlyph(Graphics g, int itemHeight, string kind, bool isHovered, bool isEnabled)
+        private void DrawLeadingGlyph(Graphics g, int itemHeight, float cx, string kind, bool isHovered, bool isEnabled)
         {
-            float scale = EffectiveScale(g);
-            float cx = 16f * scale;
+            float scale = EffectiveScale();
             float cy = GetVisualCenterY(itemHeight);
 
             // Status header live dot: "dot:on" | "dot:off" | "dot:busy" | "dot:error"
@@ -575,11 +579,10 @@ namespace XiaomiDimming
             }
         }
 
-        private void DrawRadioIndicator(Graphics g, int itemHeight, bool isChecked, bool isEnabled)
+        private void DrawRadioIndicator(Graphics g, int itemHeight, float cx, bool isChecked, bool isEnabled)
         {
-            float scale = EffectiveScale(g);
+            float scale = EffectiveScale();
             float size = 13f * scale;
-            float cx = 16f * scale;
             float cy = GetVisualCenterY(itemHeight);
             float x = cx - size / 2f;
             float y = cy - size / 2f;
@@ -604,11 +607,10 @@ namespace XiaomiDimming
             }
         }
 
-        private void DrawCheckIndicator(Graphics g, int itemHeight, bool isChecked, bool isEnabled)
+        private void DrawCheckIndicator(Graphics g, int itemHeight, float cx, bool isChecked, bool isEnabled)
         {
-            float scale = EffectiveScale(g);
+            float scale = EffectiveScale();
             float size = 13f * scale;
-            float cx = 16f * scale;
             float cy = GetVisualCenterY(itemHeight);
             var box = new RectangleF(cx - size / 2f, cy - size / 2f, size, size);
 
@@ -652,21 +654,33 @@ namespace XiaomiDimming
                                    string.Equals(e.Text, mi.ShortcutKeyDisplayString, StringComparison.Ordinal));
             string kind = mi != null ? (mi.Tag as string) : null;
 
-            // Center text strictly around GetVisualCenterY (rect y=1..Height-2) with -1px compensation for Segoe UI Variable leading
-            var centeredRect = new Rectangle(e.TextRectangle.X, 0, e.TextRectangle.Width, Math.Max(1, e.Item.Height - 2));
+            float scale = EffectiveScale();
+            int inset = (int)Math.Round(5.0f * scale);
+            int localLeft = (e.ToolStrip != null)
+                ? Math.Max(1, inset - e.Item.Bounds.Left)
+                : inset;
+            var owner = e.Item != null ? e.Item.Owner : null;
+            int localRight = (owner != null)
+                ? Math.Min(e.Item.Width - 1, (owner.Width - 1 - inset) - e.Item.Bounds.Left)
+                : (e.Item.Width - inset);
+            int textHeight = Math.Max(1, e.Item.Height - Math.Max(1, (int)Math.Round(1.0f * scale)));
 
             if (isShortcutText)
             {
+                int rightEdge = localRight - (int)Math.Round(10.0f * scale);
+                int w = Math.Max(1, rightEdge - localLeft);
                 e.TextColor = palette.TextSecondary;
-                e.TextRectangle = centeredRect;
+                e.TextRectangle = new Rectangle(localLeft, 0, w, textHeight);
                 e.TextFormat = TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.HidePrefix;
             }
             else
             {
+                int textLeft = localLeft + (int)Math.Round(25.0f * scale);
+                int textWidth = Math.Max(1, localRight - textLeft - (int)Math.Round(8.0f * scale));
                 e.TextColor = !e.Item.Enabled
                     ? palette.TextSecondary
                     : (kind == "exit" && e.Item.Selected ? palette.DangerText : palette.TextPrimary);
-                e.TextRectangle = centeredRect;
+                e.TextRectangle = new Rectangle(textLeft, 0, textWidth, textHeight);
                 e.TextFormat = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.HidePrefix;
             }
             base.OnRenderItemText(e);
@@ -681,19 +695,22 @@ namespace XiaomiDimming
 
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            float scale = EffectiveScale();
             float cx = e.ImageRectangle.X + e.ImageRectangle.Width / 2f;
             float cy = e.ImageRectangle.Y + e.ImageRectangle.Height / 2f;
-            float r = 2.6f;
+            float r = 2.6f * scale;
             using (var b = new SolidBrush(palette.Accent))
                 g.FillEllipse(b, cx - r, cy - r, r * 2f, r * 2f);
         }
 
         protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
         {
+            float scale = EffectiveScale();
+            int inset = (int)Math.Round(5.0f * scale);
             int y = e.Item.Height / 2;
-            int left = (e.ToolStrip != null) ? Math.Max(1, 5 - e.Item.Bounds.Left) : 5;
-            int right = (e.ToolStrip != null) ? Math.Min(e.Item.Width - 1, (e.ToolStrip.Width - 6) - e.Item.Bounds.Left) : (e.Item.Width - 5);
-            using (var p = new Pen(palette.MenuSeparator, 1f))
+            int left = (e.ToolStrip != null) ? Math.Max(1, inset - e.Item.Bounds.Left) : inset;
+            int right = (e.ToolStrip != null) ? Math.Min(e.Item.Width - 1, (e.ToolStrip.Width - 1 - inset) - e.Item.Bounds.Left) : (e.Item.Width - inset);
+            using (var p = new Pen(palette.MenuSeparator, Math.Max(1f, (float)Math.Floor(scale))))
                 e.Graphics.DrawLine(p, left, y, right, y);
         }
 
@@ -701,8 +718,13 @@ namespace XiaomiDimming
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            float scale = EffectiveScale(g);
-            float cx = e.ArrowRectangle.X + e.ArrowRectangle.Width / 2f;
+            float scale = EffectiveScale();
+            int inset = (int)Math.Round(5.0f * scale);
+            var owner = e.Item != null ? e.Item.Owner : null;
+            int localRight = (owner != null)
+                ? Math.Min(e.Item.Width - 1, (owner.Width - 1 - inset) - e.Item.Bounds.Left)
+                : (e.Item.Width - inset);
+            float cx = localRight - 10.0f * scale;
             float cy = GetVisualCenterY(e.Item.Height);
             float hw = 2.3f * scale;
             float hh = 4.2f * scale;

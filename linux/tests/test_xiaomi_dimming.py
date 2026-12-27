@@ -611,7 +611,7 @@ class XiaomiDimmingLinuxTests(unittest.TestCase):
         )
         gate_cn = eng_cn.evaluate_firmware_gate(fake_cn, Deadline(3000), OpStats())
         self.assertTrue(gate_cn.passed)
-        self.assertEqual(gate_cn.matched_profile_name, "Redmi G Pro 27 1.0.19")
+        self.assertEqual(gate_cn.matched_profile_name, "Redmi G Pro 27 1.0.12 / 1.0.19")
         self.assertEqual(eng_cn.set_mode(fake_cn, DimmingState.HIGH, Deadline(3000), OpStats()).state, DimmingState.HIGH)
 
         # Unrecognized EDID model blocked with 0 writes

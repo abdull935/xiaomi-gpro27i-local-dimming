@@ -100,7 +100,7 @@ You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (appe
 | Component | Status | Notes |
 |---|---|---|
 | **Monitor** | **Xiaomi G Pro 27i (`XMI27B2`) & Redmi G Pro 27 CN (`XMIB015`)** | Strictly verified by 12-byte EDID header (`00 FF FF FF FF FF FF 00 61 A9 B2 27` or `15 B0`) |
-| **Firmware** | **Verified on `1.0.0.7` (`XMI27B2`) & `1.0.19` (`XMIB015`)** | Only EDID + firmware fingerprints listed in `KnownFirmware.VerifiedProfiles` allow writes. All other firmware runs in **read-only mode** (`probe` / `status` only). Escape hatch: `allow_unknown_firmware=true` in config (skips VCP/EDID fingerprint only — never skips panel string or `SC2E` sanity checks). |
+| **Firmware** | **Verified on `1.0.0.7` (`XMI27B2`) & `1.0.12` / `1.0.19` (`XMIB015`)** | Only EDID + firmware fingerprints listed in `KnownFirmware.VerifiedProfiles` allow writes. All other firmware runs in **read-only mode** (`probe` / `status` only). Escape hatch: `allow_unknown_firmware=true` in config (skips VCP/EDID fingerprint only — never skips panel string or `SC2E` sanity checks). |
 | **AMD GPUs** | **Hardware-verified** | Windows (`atiadlxx.dll`, RX 9070 XT DP 180Hz & HDMI) & Linux (`amdgpu` `/dev/i2c-*`) |
 | **NVIDIA GPUs** | **Hardware-verified** | Windows (`nvapi64.dll`, RTX 3070 DP) & Linux (`nvidia`/`nouveau` `/dev/i2c-*`) |
 | **Intel GPUs** | **Hardware-verified** | Windows (`ControlLib.dll` IGCL, 11th-gen+ Core iGPU & Arc — click **Restart as Administrator** once + tick **Start with Windows**) & Linux (`i915`/`xe` `/dev/i2c-*`, no root needed) |

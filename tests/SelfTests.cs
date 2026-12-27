@@ -941,12 +941,12 @@ namespace XiaomiDimming
             Assert(EdidVerifier.FormatPnpId(edidOther) == "XMI9999", "Expected XMI9999 diagnostic decode");
             Assert(EdidVerifier.MatchSupportedModel(edidOther) == null, "Unknown Xiaomi product must not match");
 
-            // XMIB015 (Redmi G Pro 27 CN, 1.0.19) is verified in VerifiedProfiles and must pass the gate & switch cleanly
+            // XMIB015 (Redmi G Pro 27 CN, 1.0.12 / 1.0.19) is verified in VerifiedProfiles and must pass the gate & switch cleanly
             var fakeCn = new FakeMonitor(2001) { EdidModel = "XMIB015" };
             var engCn = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep);
 
             var gateCn = engCn.EvaluateFirmwareGate(fakeCn, new Deadline(3000), new OpStats());
-            Assert(gateCn.Passed && gateCn.EdidModel == "XMIB015" && gateCn.MatchedProfileName == "Redmi G Pro 27 1.0.19",
+            Assert(gateCn.Passed && gateCn.EdidModel == "XMIB015" && gateCn.MatchedProfileName == "Redmi G Pro 27 1.0.12 / 1.0.19",
                 "XMIB015 must pass verified firmware gate");
             var snapCn = engCn.SetMode(fakeCn, DimmingState.High, new Deadline(3000), new OpStats());
             Assert(snapCn.State == DimmingState.High, "XMIB015 SetMode(High) must succeed");

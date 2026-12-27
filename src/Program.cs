@@ -320,7 +320,7 @@ namespace XiaomiDimming
             {
                 Font = menuFont,
                 ShowImageMargin = false,
-                ShowCheckMargin = true,
+                ShowCheckMargin = false,
                 Padding = new Padding(4, 6, 4, 8)
             };
             menu.HandleCreated += delegate { NativeDwm.ApplyRoundedCorners(menu.Handle, ThemePalette.Resolve(settings.Theme).MenuBorder); };
@@ -547,7 +547,7 @@ namespace XiaomiDimming
                             {
                                 Rectangle ownerRect = owner.Bounds;
                                 Rectangle screenArea = Screen.FromRectangle(ownerRect).WorkingArea;
-                                int subWidth = dd.PreferredSize.Width;
+                                int subWidth = Math.Max(dd.Width, Math.Max(dd.MinimumSize.Width, dd.PreferredSize.Width));
                                 // Keep nested submenus on the same monitor instead of spilling onto a display to the right
                                 parentItem.DropDownDirection = (ownerRect.Right + subWidth > screenArea.Right)
                                     ? ToolStripDropDownDirection.Left
@@ -762,8 +762,11 @@ namespace XiaomiDimming
             float targetFontPx, uiScale;
             IntPtr hwnd = menu.IsHandleCreated ? menu.Handle : IntPtr.Zero;
             DisplayDpiHelper.GetMenuMetricsForPoint(Cursor.Position, hwnd, out targetFontPx, out uiScale);
-            if (Math.Abs(targetFontPx - currentMenuFontPx) < 0.15f)
+            if (Math.Abs(targetFontPx - currentMenuFontPx) < 0.15f && Math.Abs(uiScale - currentMenuUiScale) < 0.02f)
+            {
+                LayoutMenuRecursive(menu, menuFont, currentMenuUiScale);
                 return;
+            }
 
             currentMenuFontPx = targetFontPx;
             currentMenuUiScale = uiScale;
@@ -771,17 +774,29 @@ namespace XiaomiDimming
             var oldMenuFont = menuFont;
             menuFont = CreatePreferredUiFont(targetFontPx, FontStyle.Regular);
 
+            int padL = (int)Math.Round(2.0f * uiScale);
             int padV = (int)Math.Round(2.0f * uiScale);
             int padR = (int)Math.Round(10.0f * uiScale);
             int sepH = (int)Math.Round(5.0f * uiScale);
-            ApplyFontRecursive(menu, menuFont, new Padding(2, padV, padR, padV), sepH);
-            ApplyMenuTheme();
-            menu.PerformLayout();
+            int sepM = Math.Max(1, (int)Math.Round(1.0f * uiScale));
+
+            menu.SuspendLayout();
+            try
+            {
+                ApplyFontRecursive(menu, menuFont, new Padding(padL, padV, padR, padV), sepH, sepM);
+                exitItem.Margin = new Padding(0, 0, 0, sepM);
+                ApplyMenuTheme();
+            }
+            finally
+            {
+                menu.ResumeLayout(true);
+            }
+            LayoutMenuRecursive(menu, menuFont, uiScale);
 
             if (oldMenuFont != null) oldMenuFont.Dispose();
         }
 
-        private static void ApplyFontRecursive(ToolStrip strip, Font font, Padding itemPad, int sepHeight)
+        private static void ApplyFontRecursive(ToolStrip strip, Font font, Padding itemPad, int sepHeight, int sepMargin)
         {
             strip.Font = font;
             foreach (ToolStripItem item in strip.Items)
@@ -792,12 +807,59 @@ namespace XiaomiDimming
                     mi.Font = font;
                     mi.Padding = itemPad;
                     if (mi.HasDropDownItems)
-                        ApplyFontRecursive(mi.DropDown, font, itemPad, sepHeight);
+                        ApplyFontRecursive(mi.DropDown, font, itemPad, sepHeight, sepMargin);
                 }
                 else if (item is ToolStripSeparator)
                 {
                     item.Height = sepHeight;
+                    item.Margin = new Padding(0, sepMargin, 0, sepMargin);
                 }
+            }
+        }
+
+        private static void LayoutMenuRecursive(ToolStrip strip, Font font, float uiScale)
+        {
+            int leftGutter = (int)Math.Round(34.0f * uiScale);
+            int rightMargin = (int)Math.Round(22.0f * uiScale);
+            int shortcutGap = (int)Math.Round(22.0f * uiScale);
+            int arrowSpace = (int)Math.Round(18.0f * uiScale);
+            int maxW = (int)Math.Round(160.0f * uiScale);
+
+            foreach (ToolStripItem item in strip.Items)
+            {
+                var mi = item as ToolStripMenuItem;
+                if (mi == null || !mi.Available) continue;
+                int w = leftGutter + TextRenderer.MeasureText(mi.Text ?? "", font).Width + rightMargin;
+                if (!string.IsNullOrEmpty(mi.ShortcutKeyDisplayString))
+                    w += shortcutGap + TextRenderer.MeasureText(mi.ShortcutKeyDisplayString, font).Width;
+                else if (mi.HasDropDownItems)
+                    w += arrowSpace;
+                if (w > maxW) maxW = w;
+            }
+
+            int itemW = Math.Max(1, maxW - (int)Math.Round(8.0f * uiScale));
+            int itemH = Math.Max(
+                TextRenderer.MeasureText("Ag", font).Height + (int)Math.Round(8.0f * uiScale),
+                (int)Math.Round(24.0f * uiScale));
+            foreach (ToolStripItem item in strip.Items)
+            {
+                var mi = item as ToolStripMenuItem;
+                if (mi != null)
+                {
+                    mi.AutoSize = false;
+                    mi.Size = new Size(itemW, itemH);
+                }
+            }
+            strip.MinimumSize = new Size(maxW, 0);
+            strip.PerformLayout();
+            Size pref = strip.GetPreferredSize(Size.Empty);
+            strip.Size = new Size(Math.Max(pref.Width, maxW), pref.Height);
+            strip.PerformLayout();
+            foreach (ToolStripItem item in strip.Items)
+            {
+                var mi = item as ToolStripMenuItem;
+                if (mi != null && mi.HasDropDownItems)
+                    LayoutMenuRecursive(mi.DropDown, font, uiScale);
             }
         }
 
@@ -886,7 +948,7 @@ namespace XiaomiDimming
             if (dd != null)
             {
                 dd.ShowImageMargin = false;
-                dd.ShowCheckMargin = true;
+                dd.ShowCheckMargin = false;
                 int pH = (int)Math.Round(4.0f * uiScale);
                 int pTop = (int)Math.Round(6.0f * uiScale);
                 int pBot = (int)Math.Round(8.0f * uiScale);
@@ -1589,7 +1651,10 @@ namespace XiaomiDimming
             if (tip.Length > 63) tip = tip.Substring(0, 63);
             trayIcon.Text = tip;
             if (menu.Visible)
+            {
+                LayoutMenuRecursive(menu, menuFont, currentMenuUiScale);
                 InvalidateMenuRecursive(menu);
+            }
         }
 
         private void RequestGracefulExit()

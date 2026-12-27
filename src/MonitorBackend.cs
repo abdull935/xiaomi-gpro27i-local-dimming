@@ -341,7 +341,7 @@ namespace XiaomiDimming
         /// <summary>
         /// Strictly matches supported Xiaomi/Redmi G Pro 27i EDIDs:
         ///   - XMI27B2: 00 FF FF FF FF FF FF 00 61 A9 B2 27 (Xiaomi G Pro 27i Global)
-        ///   - XMIB015: 00 FF FF FF FF FF FF 00 61 A9 15 B0 (Redmi G Pro 27 CN — read-only until verified)
+        ///   - XMIB015: 00 FF FF FF FF FF FF 00 61 A9 15 B0 (Redmi G Pro 27 CN — verified on 1.0.12 / 1.0.19)
         /// </summary>
         public static string MatchSupportedModel(byte[] edid)
         {
