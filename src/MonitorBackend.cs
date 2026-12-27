@@ -3,10 +3,61 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 
 namespace XiaomiDimming
 {
+    internal static class DdcMutexFactory
+    {
+        /// <summary>
+        /// Opens or creates a named mutex accessible to both standard and UAC-elevated tokens
+        /// of the current Windows user (plus Builtin Administrators), preventing UnauthorizedAccessException
+        /// when a standard CLI runs alongside an elevated Intel tray while keeping Local\ mutex names
+        /// compatible with sibling DDC utilities and blocking other local users.
+        /// </summary>
+        public static Mutex OpenOrCreateCurrentUserMutex(string name, bool initiallyOwned, out bool createdNew)
+        {
+            MutexSecurity sec = null;
+            try
+            {
+                sec = new MutexSecurity();
+                sec.SetAccessRuleProtection(true, false);
+                using (var id = WindowsIdentity.GetCurrent())
+                {
+                    if (id != null && id.User != null)
+                    {
+                        sec.AddAccessRule(new MutexAccessRule(
+                            id.User,
+                            MutexRights.Synchronize | MutexRights.Modify,
+                            AccessControlType.Allow));
+                    }
+                }
+                sec.AddAccessRule(new MutexAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                    MutexRights.FullControl,
+                    AccessControlType.Allow));
+            }
+            catch
+            {
+                sec = null;
+            }
+
+            try
+            {
+                if (sec != null)
+                    return new Mutex(initiallyOwned, name, out createdNew, sec);
+                return new Mutex(initiallyOwned, name, out createdNew);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                createdNew = false;
+                return Mutex.OpenExisting(name, MutexRights.Synchronize | MutexRights.Modify);
+            }
+        }
+    }
+
     internal interface IDdcSession : IDisposable
     {
         string GpuVendor { get; }
@@ -140,6 +191,7 @@ namespace XiaomiDimming
             if (pDup == IntPtr.Zero || pDup2 == IntPtr.Zero || pClose == IntPtr.Zero ||
                 pOpen == IntPtr.Zero || pFlush == IntPtr.Zero)
             {
+                NativeDllLoader.FreeLibrary(h);
                 return null;
             }
             return new CrtBinding
@@ -183,6 +235,9 @@ namespace XiaomiDimming
 
                 try
                 {
+                    // Capture real Win32 STD_OUTPUT_HANDLE BEFORE CRT _dup2 mutates it (#14).
+                    try { origStdOut = GetStdHandle(STD_OUTPUT_HANDLE); } catch { }
+
                     // 1. Redirect CRT fd 1 (ucrtbase.dll & msvcrt.dll) to NUL
                     for (int i = 0; i < crts.Length; i++)
                     {
@@ -213,7 +268,6 @@ namespace XiaomiDimming
                     // 2. Redirect Win32 STD_OUTPUT_HANDLE to NUL
                     try
                     {
-                        origStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
                         hNull = CreateFile("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                             IntPtr.Zero, OPEN_EXISTING, 0u, IntPtr.Zero);
                         if (hNull != INVALID_HANDLE_VALUE && hNull != IntPtr.Zero)
@@ -234,15 +288,6 @@ namespace XiaomiDimming
                         try { crts[i].Fflush(IntPtr.Zero); } catch { }
                     }
 
-                    if (win32Redirected)
-                    {
-                        try { SetStdHandle(STD_OUTPUT_HANDLE, origStdOut); } catch { }
-                    }
-                    if (hNull != INVALID_HANDLE_VALUE && hNull != IntPtr.Zero)
-                    {
-                        try { CloseHandle(hNull); } catch { }
-                    }
-
                     for (int i = crts.Length - 1; i >= 0; i--)
                     {
                         if (savedFds[i] >= 0)
@@ -254,6 +299,15 @@ namespace XiaomiDimming
                             }
                             catch { }
                         }
+                    }
+
+                    if (win32Redirected)
+                    {
+                        try { SetStdHandle(STD_OUTPUT_HANDLE, origStdOut); } catch { }
+                    }
+                    if (hNull != INVALID_HANDLE_VALUE && hNull != IntPtr.Zero)
+                    {
+                        try { CloseHandle(hNull); } catch { }
                     }
                 }
             }
@@ -287,7 +341,7 @@ namespace XiaomiDimming
         /// <summary>
         /// Strictly matches supported Xiaomi/Redmi G Pro 27i EDIDs:
         ///   - XMI27B2: 00 FF FF FF FF FF FF 00 61 A9 B2 27 (Xiaomi G Pro 27i Global)
-        ///   - XMIB015: 00 FF FF FF FF FF FF 00 61 A9 15 B0 (Redmi G Pro 27 CN — read-only until verified)
+        ///   - XMIB015: 00 FF FF FF FF FF FF 00 61 A9 15 B0 (Redmi G Pro 27 CN — verified on 1.0.12 / 1.0.19)
         /// </summary>
         public static string MatchSupportedModel(byte[] edid)
         {
@@ -524,7 +578,7 @@ namespace XiaomiDimming
             DdcCommandPolicy.CheckI2cAddress(DdcFrames.DDC_READ_ADDR);
             byte[] readCmd = new byte[] { DdcFrames.DDC_READ_ADDR };
             int rLen = recvBuf.Length;
-            return fnDdcAccess(adapterIdx, dispIdx, 0, 0, 1, readCmd, ref rLen, recvBuf) == ADL_OK;
+            return fnDdcAccess(adapterIdx, dispIdx, 0, 0, 1, readCmd, ref rLen, recvBuf) == ADL_OK && rLen > 0;
         }
 
         public void Dispose()
@@ -785,13 +839,13 @@ namespace XiaomiDimming
                             offset = 0
                         };
 
-                        if (s_fnGetEdid(gpus[g], mask, ref edid) == NVAPI_OK)
+                        if (s_fnGetEdid(gpus[g], mask, ref edid) == NVAPI_OK && edid.sizeofEDID >= 12)
                         {
                             string matched = EdidVerifier.MatchSupportedModel(edid.EDID_Data);
                             if (matched != null)
                             {
                                 string conn = "Digital (~EDID)";
-                                if (edid.EDID_Data[20] >= 0x80)
+                                if (edid.sizeofEDID >= 21 && edid.EDID_Data[20] >= 0x80)
                                 {
                                     int iface = edid.EDID_Data[20] & 0x0F;
                                     if (iface == 5) conn = "DisplayPort (~EDID)";
@@ -868,10 +922,13 @@ namespace XiaomiDimming
         public bool ReadDdcRaw(byte[] recvBuf)
         {
             IntPtr pData = Marshal.AllocHGlobal(recvBuf.Length);
+            byte[] zeros = new byte[recvBuf.Length];
             try
             {
                 return readAddrSelector.ReadWithProbe(recvBuf, delegate(byte addr, byte[] dest)
                 {
+                    // Zero unmanaged buffer before every read so short driver reads never expose heap garbage (#16).
+                    Marshal.Copy(zeros, 0, pData, dest.Length);
                     var info = new NV_I2C_INFO_V3
                     {
                         version = (3u << 16) | (uint)Marshal.SizeOf(typeof(NV_I2C_INFO_V3)),
@@ -1240,17 +1297,23 @@ namespace XiaomiDimming
                         initArgs.AppVersion = MakeVersion(1, 1);
                         r = fnInit(ref initArgs, out localApi);
                     }
-                    if (r == CTL_RESULT_ERROR_INVALID_SIZE_V10 || r == CTL_RESULT_ERROR_INVALID_SIZE)
+                    if (r == CTL_RESULT_ERROR_INVALID_SIZE_V10)
                     {
-                        // Early 11th-gen OEM IGCL 1.0.x (e.g. ControlLib.dll 1.0.10) predates ApplicationUID (Size = 20)
-                        // and uses the original 2-argument ctlEnumerateDevices(pCount, phDevices) signature.
-                        usedLegacyInit = true;
+                        // Strictly gate 2-arg legacy ctlEnumerateDevices on the pre-ApplicationUID 1.0.10
+                        // INVALID_SIZE_V10 (0x4000000D) code so modern 3-arg ControlLib.dll is never called
+                        // with a 2-arg signature (#15).
                         initArgs.Size = CTL_INIT_ARGS_LEGACY_V10_SIZE;
                         initArgs.Version = 0;
                         initArgs.AppVersion = MakeVersion(1, 0);
                         initArgs.flags = 0;
                         initArgs.SupportedVersion = 0;
                         r = fnInit(ref initArgs, out localApi);
+                        if (IsSuccess(r) && localApi != IntPtr.Zero &&
+                            (initArgs.SupportedVersion >> 16) == 1u &&
+                            (initArgs.SupportedVersion & 0xFFFFu) == 0u)
+                        {
+                            usedLegacyInit = true;
+                        }
                     }
                     hApi = localApi;
                     return r;
@@ -1522,10 +1585,10 @@ namespace XiaomiDimming
                 };
 
                 uint res = s_fnI2CAccess(hDisplayOutput, ref args);
-                if (res == CTL_RESULT_SUCCESS && args.Data != null)
+                if (res == CTL_RESULT_SUCCESS && args.Data != null && args.DataSize > 0)
                 {
                     int copyLen = dest.Length;
-                    if (args.DataSize > 0 && args.DataSize < (uint)copyLen)
+                    if (args.DataSize < (uint)copyLen)
                         copyLen = (int)args.DataSize;
                     Array.Copy(args.Data, 0, dest, 0, copyLen);
                     return true;
@@ -1688,9 +1751,15 @@ namespace XiaomiDimming
         public void InvalidateGate()
         {
             cachedGate = null;
+            Array.Clear(hasConfirmedPreserved, 0, hasConfirmedPreserved.Length);
             hasConfirmed42cPreserved = false;
             enteredLdFromPwmMode = LoadPwmHandoffState();
             primer.ResetSessionState();
+        }
+
+        public void ReloadPwmHandoffState()
+        {
+            enteredLdFromPwmMode = LoadPwmHandoffState();
         }
 
         public bool TryReadVcp(
@@ -1842,6 +1911,8 @@ namespace XiaomiDimming
                 stats.ReadRetries++;
                 sleep(attempt < 4 ? 2 : 8);
             }
+            // Mark transport fault strictly on deadline timeout (zero overhead on normal reads/retries, #8).
+            primer.NotifyTransportFault();
             return false;
         }
 
@@ -2491,41 +2562,69 @@ namespace XiaomiDimming
 
                     if (!ok)
                     {
-                        // 4. Best-effort rollback within a dedicated rollback deadline:
+                        // 4. Best-effort rollback within a dedicated rollback deadline (#6, #7 — error path ONLY):
                         //    Restore every attempted register (including SC2E_4B & RIU 0x042C if touched)
-                        //    in exact reverse stage order back to preVals[idx].
+                        //    in exact reverse stage order back to preVals[idx], preserving live masked bits.
                         var rbDeadline = new Deadline(RollbackBudgetMs);
-                        for (int m = attemptedIndices.Count - 1; m >= 0 && !rbDeadline.Expired; m--)
+                        bool allRolledBack = true;
+                        bool touched42c = false;
+                        bool rolledBack42c = true;
+                        for (int m = attemptedIndices.Count - 1; m >= 0; m--)
                         {
                             int idx = attemptedIndices[m];
+                            if (idx == 8) touched42c = true;
+                            if (rbDeadline.Expired)
+                            {
+                                allRolledBack = false;
+                                if (idx == 8) rolledBack42c = false;
+                                continue;
+                            }
                             int sliceMs = Math.Max(15, rbDeadline.RemainingMs / (m + 1));
                             var regRbDeadline = new Deadline(sliceMs);
+                            bool regRestored = false;
                             try
                             {
                                 byte curVal;
-                                if (TryReadRegBound(s, addrs[idx], regRbDeadline, stats, out curVal) && curVal != preVals[idx])
+                                if (TryReadRegBound(s, addrs[idx], regRbDeadline, stats, out curVal))
                                 {
-                                    TryWriteRegVerified(s, addrs[idx], preVals[idx], curVal, regRbDeadline, stats);
+                                    byte mask = DdcCommandPolicy.GetControlledBitMask(addrs[idx]);
+                                    byte restoreVal = (byte)((curVal & ~mask) | (preVals[idx] & mask));
+                                    if (curVal == restoreVal)
+                                        regRestored = true;
+                                    else
+                                        regRestored = TryWriteRegVerified(s, addrs[idx], restoreVal, curVal, regRbDeadline, stats);
                                 }
                             }
                             catch (PolicyViolationException)
                             {
-                                // Should never happen when restoring exact pre-read value
+                                regRestored = false;
+                            }
+                            if (!regRestored)
+                            {
+                                allRolledBack = false;
+                                if (idx == 8) rolledBack42c = false;
                             }
                         }
+
+                        // If Stage 2 flipped RIU 0x042C bit 2 -> 1 and rollback failed to restore it,
+                        // persist pwm_handoff.flag so a later Off call still restores Global-PWM (#6).
+                        if (willEnterLdFromPwm && touched42c && !rolledBack42c)
+                            SavePwmHandoffState(true);
 
                         // Measure actual resulting hardware state if link is still alive
                         DimmingSnapshot measured;
                         var measDeadline = new Deadline(PostRollbackMeasureBudgetMs);
                         if (TryReadSnapshot(s, measDeadline, stats, out measured))
                         {
-                            if (measured.State == pre.State)
+                            if (allRolledBack && pre.State != DimmingState.Unknown && measured.State == pre.State)
                             {
                                 throw new DdcTimeoutException(string.Format(
                                     "Write failed on 0x{0:X8}; rolled back cleanly to {1} [{2}].",
                                     addrs[i], measured.State, measured.FormatRegisters()));
                             }
-                            if (measured.State == target && !willEnterLdFromPwm && !willExitLdToPwm)
+                            // Never silently return success if SC2E_4B (idx 7) or RIU 0x042C (idx 8) failed (#6).
+                            if (i < 7 && writeReqs[7] == null && writeReqs[8] == null &&
+                                !willEnterLdFromPwm && !willExitLdToPwm && measured.State == target)
                             {
                                 return measured;
                             }
@@ -2682,7 +2781,8 @@ namespace XiaomiDimming
                     if (useCrossProcessMutex)
                     {
                         bool createdNew;
-                        busMutex = new Mutex(false, @"Local\XiaomiGPro27iDdcBusLock_v2", out createdNew);
+                        busMutex = DdcMutexFactory.OpenOrCreateCurrentUserMutex(
+                            @"Local\XiaomiGPro27iDdcBusLock_v2", false, out createdNew);
                         try { acquired = busMutex.WaitOne(BusMutexWaitMs); }
                         catch (AbandonedMutexException) { acquired = true; }
                         if (!acquired)
@@ -2795,13 +2895,42 @@ namespace XiaomiDimming
             return res;
         }
 
+        public void RefreshPwmHandoffState()
+        {
+            if (Monitor.TryEnter(sync, 250))
+            {
+                try
+                {
+                    if (activeEngine != null) activeEngine.ReloadPwmHandoffState();
+                }
+                finally { Monitor.Exit(sync); }
+            }
+        }
+
         public void Dispose()
         {
-            lock (sync)
+            TryDisposeNonBlocking(-1);
+        }
+
+        public void TryDisposeNonBlocking(int timeoutMs)
+        {
+            bool locked = (timeoutMs < 0) ? true : false;
+            if (timeoutMs < 0) Monitor.Enter(sync);
+            else locked = Monitor.TryEnter(sync, timeoutMs);
+            if (!locked)
+            {
+                disposed = true;
+                return;
+            }
+            try
             {
                 if (disposed) return;
                 disposed = true;
                 CloseSessionLocked("shutdown");
+            }
+            finally
+            {
+                Monitor.Exit(sync);
             }
         }
     }
@@ -2879,6 +3008,12 @@ namespace XiaomiDimming
             Manager.Invalidate(reason);
         }
 
+        public static void ClearPwmHandoffIfNativeOsdOn()
+        {
+            ClearPwmHandoffStateFile();
+            Manager.RefreshPwmHandoffState();
+        }
+
         private static void ClearPwmHandoffStateFile()
         {
             try
@@ -2898,6 +3033,11 @@ namespace XiaomiDimming
         public static void Shutdown()
         {
             Manager.Dispose();
+        }
+
+        public static void ShutdownNonBlocking(int timeoutMs)
+        {
+            Manager.TryDisposeNonBlocking(timeoutMs);
         }
 
         public static OperationResult GetStatusResult() { return Manager.GetStatus(); }

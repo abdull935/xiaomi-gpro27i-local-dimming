@@ -611,7 +611,7 @@ class XiaomiDimmingLinuxTests(unittest.TestCase):
         )
         gate_cn = eng_cn.evaluate_firmware_gate(fake_cn, Deadline(3000), OpStats())
         self.assertTrue(gate_cn.passed)
-        self.assertEqual(gate_cn.matched_profile_name, "Redmi G Pro 27 1.0.19")
+        self.assertEqual(gate_cn.matched_profile_name, "Redmi G Pro 27 1.0.12 / 1.0.19")
         self.assertEqual(eng_cn.set_mode(fake_cn, DimmingState.HIGH, Deadline(3000), OpStats()).state, DimmingState.HIGH)
 
         # Unrecognized EDID model blocked with 0 writes
@@ -908,6 +908,41 @@ class XiaomiDimmingLinuxTests(unittest.TestCase):
 
         with SessionManager(lambda: fake_hang, _short_rb_engine, use_cross_process_lock=False) as mgr_part:
             self.assertEqual(run_cli(["high"], settings, mgr_part, io.StringIO(), io.StringIO()), 6)
+
+    def test_21_security_runtime_dir_and_explicit_bus_guard(self) -> None:
+        from unittest import mock
+        from xiaomi_dimming import backend as backend_mod
+        from xiaomi_dimming.backend import LinuxI2cSession, get_runtime_dir
+
+        # A. Missing XDG_RUNTIME_DIR must NEVER fall back to world-writable /tmp
+        with tempfile.TemporaryDirectory() as td:
+            cache_home = Path(td) / "cache"
+            cache_home.mkdir(mode=0o700)
+            env = {k: v for k, v in os.environ.items() if k not in ("XDG_RUNTIME_DIR", "XDG_CACHE_HOME")}
+            env["XDG_CACHE_HOME"] = str(cache_home)
+            with mock.patch.dict(os.environ, env, clear=True):
+                rdir = get_runtime_dir()
+                self.assertEqual(rdir, cache_home / "xiaomi-dimming" / "run")
+                self.assertFalse(str(rdir).startswith("/tmp/xiaomi-dimming-"))
+                self.assertEqual(os.lstat(str(rdir)).st_mode & 0o077, 0)
+
+            # B. Symlinked XDG_RUNTIME_DIR must be rejected in favor of private cache dir
+            real_target = Path(td) / "real"
+            real_target.mkdir(mode=0o700)
+            sym_xdg = Path(td) / "sym_xdg"
+            os.symlink(str(real_target), str(sym_xdg))
+            env["XDG_RUNTIME_DIR"] = str(sym_xdg)
+            with mock.patch.dict(os.environ, env, clear=True):
+                rdir_sym = get_runtime_dir()
+                self.assertEqual(rdir_sym, cache_home / "xiaomi-dimming" / "run")
+
+        # C. --bus /dev/i2c-99 pointing to a non-display SMBus must refuse WITHOUT probing I2C 0x50
+        with mock.patch.object(backend_mod, "_inspect_i2c_sysfs", return_value=(False, "Linux", "")), \
+             mock.patch.object(LinuxI2cSession, "read_edid_readonly") as mock_edid:
+            sess, diag = LinuxI2cSession.try_open(explicit_bus="/dev/i2c-99")
+            self.assertIsNone(sess)
+            self.assertIn("Refusing to probe non-display I2C bus", diag)
+            mock_edid.assert_not_called()
 
 
 if __name__ == "__main__":

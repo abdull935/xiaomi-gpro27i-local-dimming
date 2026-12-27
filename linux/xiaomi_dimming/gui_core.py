@@ -12,10 +12,10 @@ import fcntl
 import gc
 import os
 import queue
-import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -32,9 +32,38 @@ from .protocol import DimmingSnapshot, DimmingState, FirmwareGateResult, Operati
 # Config Persistence (Shared with CLI ~/.config/xiaomi-dimming/config.txt)
 # =========================================================================
 
+def _atomic_write_text(path: Path, text: str, mode: Optional[int] = None) -> None:
+    """Writes text atomically via a unique temporary file in the same directory (#28)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(text)
+        if mode is not None:
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def save_cli_settings(settings: CliSettings, path: Optional[Path] = None) -> None:
     cfg_path = path or CliSettings.default_config_path()
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
     target_str = "medium" if settings.toggle_target == DimmingState.MEDIUM else (
         "low" if settings.toggle_target == DimmingState.LOW else "high"
     )
@@ -51,7 +80,7 @@ def save_cli_settings(settings: CliSettings, path: Optional[Path] = None) -> Non
     desired_hdr_str = (
         settings.desired_mode_hdr.value.lower()
         if settings.desired_mode_hdr in (DimmingState.OFF, DimmingState.LOW, DimmingState.MEDIUM, DimmingState.HIGH)
-        else desired_str
+        else "unknown"
     )
     lines = [
         f"target={target_str}",
@@ -61,9 +90,28 @@ def save_cli_settings(settings: CliSettings, path: Optional[Path] = None) -> Non
         f"desired_mode_sdr={desired_sdr_str}",
         f"desired_mode_hdr={desired_hdr_str}",
     ]
-    tmp = cfg_path.with_suffix(".tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.replace(tmp, cfg_path)
+    _atomic_write_text(cfg_path, "\n".join(lines) + "\n")
+
+
+_DESKTOP_RESERVED_CHARS = set(" \t\n\"'\\><~|&;$*?#()`")
+
+
+def _quote_desktop_exec_arg(arg: str) -> str:
+    """Quotes a single argument per the Freedesktop Desktop Entry Exec= specification (#28):
+    uses double quotes (never POSIX single quotes), escapes \\, \", `, $, and doubles %.
+    """
+    escaped = arg.replace("%", "%%")
+    needs_quotes = (not escaped) or any(ch in _DESKTOP_RESERVED_CHARS for ch in escaped)
+    if not needs_quotes:
+        return escaped
+    inner = (
+        escaped
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("`", "\\`")
+        .replace("$", "\\$")
+    )
+    return f'"{inner}"'
 
 
 # =========================================================================
@@ -118,23 +166,20 @@ class AutostartManager:
 
     @staticmethod
     def detect_self_exec_command() -> str:
-        """Determines the cleanest command to relaunch this GUI on login."""
+        """Determines the cleanest Freedesktop-compliant Exec= command to relaunch this GUI on login."""
         argv0 = sys.argv[0] if sys.argv else ""
         if argv0:
             resolved = Path(argv0).resolve()
             if resolved.is_file():
                 if os.access(resolved, os.X_OK):
-                    return shlex.quote(str(resolved))
-                return f"{shlex.quote(sys.executable)} {shlex.quote(str(resolved))}"
-        return f"{shlex.quote(sys.executable)} -m xiaomi_dimming.gui"
+                    return _quote_desktop_exec_arg(str(resolved))
+                return f"{_quote_desktop_exec_arg(sys.executable)} {_quote_desktop_exec_arg(str(resolved))}"
+        return f"{_quote_desktop_exec_arg(sys.executable)} -m xiaomi_dimming.gui"
 
     def enable(self, exec_command: Optional[str] = None) -> Path:
         cmd = exec_command if exec_command is not None else self.detect_self_exec_command()
-        self._dir.mkdir(parents=True, exist_ok=True)
         content = self.format_desktop_entry(cmd)
-        tmp = self.desktop_path.with_suffix(".desktop.tmp")
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, self.desktop_path)
+        _atomic_write_text(self.desktop_path, content)
         return self.desktop_path
 
     def disable(self) -> None:
@@ -366,6 +411,22 @@ def copy_to_clipboard(text: str) -> bool:
     return False
 
 
+def copy_to_clipboard_async(
+    text: str,
+    on_done: Optional[Callable[[bool], None]] = None,
+) -> None:
+    """Runs external clipboard copy off the GUI main thread so slow tools never freeze the UI (#35)."""
+    def _run() -> None:
+        ok = copy_to_clipboard(text)
+        if on_done is not None:
+            try:
+                on_done(ok)
+            except Exception:
+                pass
+
+    threading.Thread(target=_run, name="xiaomi-clipboard", daemon=True).start()
+
+
 # =========================================================================
 # Immutable UI State & Non-Blocking Worker Controller
 # =========================================================================
@@ -424,8 +485,13 @@ class TrayController:
         self._autostart_enabled = autostart.is_enabled()
         self._enforce_gen = 0
         self._enforce_timer: Optional[threading.Timer] = None
-        self._is_hdr: Optional[bool] = None
-        self._hdr_source: str = "none"
+        # Keep X11 working: when WAYLAND_DISPLAY is unset, treat HDR as confirmed SDR (False), NOT None.
+        if os.environ.get("WAYLAND_DISPLAY"):
+            self._is_hdr: Optional[bool] = None
+            self._hdr_source: str = "none"
+        else:
+            self._is_hdr = False
+            self._hdr_source = "x11"
         self._on_connector_detected: Optional[Callable[[str], None]] = None
 
         self._worker = threading.Thread(target=self._worker_loop, name="xiaomi-ddc-worker", daemon=False)
@@ -645,18 +711,18 @@ class TrayController:
     def request_set_mode(self, mode: DimmingState) -> bool:
         return self._enqueue("set_mode", mode)
 
-    def request_toggle(self) -> bool:
+    def request_toggle(self, target_override: Optional[DimmingState] = None) -> bool:
         """Queues a toggle ONLY if idle and no toggle is already pending.
-        Prevents hotkey spamming (e.g. pressing Ctrl+Shift+Z 30x) from building a runaway queue.
+        Optional target_override applies to this single toggle without mutating config.txt (#25/#35).
         """
         with self._lock:
             if self._shutting_down or self._busy or self._toggle_pending:
                 return False
             self._toggle_pending = True
-            self._queue.put(("toggle", None))
+            self._queue.put(("toggle", target_override))
             return True
 
-    def request_toggle_debounced(self) -> bool:
+    def request_toggle_debounced(self, target_override: Optional[DimmingState] = None) -> bool:
         now = time.monotonic()
         with self._lock:
             if (
@@ -668,7 +734,7 @@ class TrayController:
                 return False
             self._last_click_ts = now
             self._toggle_pending = True
-            self._queue.put(("toggle", None))
+            self._queue.put(("toggle", target_override))
             return True
 
     def request_diagnostics(self, on_done: Callable[[str], None]) -> bool:
@@ -773,8 +839,26 @@ class TrayController:
                                 and desired != DimmingState.UNKNOWN
                                 and (needs_mode_fix or needs_backlight_sync)
                             )
+                            # When entering HDR with enforce_mode=True and desired_mode_hdr=UNKNOWN
+                            # while pwm_handoff is active and monitor is LD-On, resync HDR peak
+                            # (SC2E_4B=0xFF) without mutating desired_mode_hdr (#26).
+                            needs_hdr_unknown_peak_sync = (
+                                enforce_on
+                                and op in ("enforce_hdr", "enforce_wake")
+                                and active_hdr
+                                and desired == DimmingState.UNKNOWN
+                                and pwm_active
+                                and res.snapshot is not None
+                                and res.snapshot.state not in (DimmingState.OFF, DimmingState.UNKNOWN)
+                            )
+                            hdr_sync_mode = (
+                                res.snapshot.state if res.snapshot is not None else DimmingState.UNKNOWN
+                            )
                         if should_enforce:
                             res2 = self._manager.set_mode(desired, is_hdr=active_hdr)
+                            self._apply_result(res2)
+                        elif needs_hdr_unknown_peak_sync and hdr_sync_mode != DimmingState.UNKNOWN:
+                            res2 = self._manager.set_mode(hdr_sync_mode, is_hdr=True)
                             self._apply_result(res2)
                         elif enforce_on and needs_pwm_restore:
                             res2 = self._manager.restore_pwm_if_needed()
@@ -801,7 +885,8 @@ class TrayController:
                 elif op == "toggle":
                     with self._lock:
                         active_hdr = (self._is_hdr is True)
-                    res = self._manager.toggle(toggle_target, is_hdr=active_hdr)
+                    eff_target = arg if isinstance(arg, DimmingState) else toggle_target
+                    res = self._manager.toggle(eff_target, is_hdr=active_hdr)
                     self._apply_result(res)
                     if res.success and res.snapshot is not None and res.snapshot.state != DimmingState.UNKNOWN:
                         with self._lock:

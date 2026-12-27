@@ -574,6 +574,20 @@ namespace XiaomiDimming
             }
         }
 
+        /// <summary>
+        /// Returns the controlled bit mask for an allowed register write (1-bits are controlled by this app;
+        /// 0-bits are preserved read-modify-write bits owned by monitor firmware).
+        /// </summary>
+        public static byte GetControlledBitMask(uint addr)
+        {
+            if (addr == REG_ENABLE) return 0x40;
+            if (addr == REG_GAIN_LO) return 0xF0;
+            if (addr == REG_GAIN_HI) return 0x01;
+            if (addr == REG_PARAM2) return 0x0F;
+            if (addr == REG_BL_MODE_GPIO) return 0x04;
+            return 0xFF;
+        }
+
         private static uint ReadU32BE(byte[] b, int offset)
         {
             return ((uint)b[offset] << 24) |
@@ -774,10 +788,12 @@ namespace XiaomiDimming
                 0x45CC, // VCP 0xC6 (Application Enable Key)
                 0x0074  // VCP 0xFD (Vendor-specific code)
             ),
-            // Captured LIVE via read-only probe on Redmi G Pro 27 CN (XMIB015, 1.0.19, RTX 3070 DP)
-            // across all 4 OSD modes (Off/Low/Medium/High); all 7 SC2E registers match 1.0.0.7 byte-for-byte.
+            // Captured LIVE via read-only probe on Redmi G Pro 27 CN (XMIB015):
+            //   - Firmware 1.0.19 (RTX 3070 DP) and Firmware 1.0.12 (RX 6600 DP, Issue #8)
+            //   - Across all 4 OSD modes (Off/Low/Medium/High); VCP C9=0x0000, C8=0x5605, C6=0x45CC, FD=0x0074,
+            //     panel string, RIU 0x042C, SC2E_4B, and all 7 SC2E registers match 1.0.0.7 byte-for-byte.
             new FirmwareFingerprint(
-                "Redmi G Pro 27 1.0.19",
+                "Redmi G Pro 27 1.0.12 / 1.0.19",
                 "XMIB015",
                 ExpectedPanelSubstring,
                 0x0000,

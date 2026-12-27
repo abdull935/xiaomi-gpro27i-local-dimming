@@ -686,7 +686,7 @@ class KnownFirmware:
             expected_vcp_fd=0x0074,
         ),
         FirmwareFingerprint(
-            name="Redmi G Pro 27 1.0.19",
+            name="Redmi G Pro 27 1.0.12 / 1.0.19",
             edid_model="XMIB015",
             panel_id_substring=EXPECTED_PANEL_SUBSTRING,
             expected_vcp_c9=0x0000,

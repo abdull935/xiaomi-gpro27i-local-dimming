@@ -23,7 +23,7 @@ class CliSettings:
     enforce_mode: bool = False
     desired_mode: DimmingState = DimmingState.OFF
     desired_mode_sdr: DimmingState = DimmingState.OFF
-    desired_mode_hdr: DimmingState = DimmingState.OFF
+    desired_mode_hdr: DimmingState = DimmingState.UNKNOWN
 
     @staticmethod
     def default_config_path() -> Path:
@@ -42,6 +42,8 @@ class CliSettings:
             return DimmingState.LOW
         if vl == "off":
             return DimmingState.OFF
+        if vl == "unknown":
+            return DimmingState.UNKNOWN
         return None
 
     @classmethod
@@ -89,7 +91,7 @@ class CliSettings:
         if not has_sdr:
             settings.desired_mode_sdr = settings.desired_mode
         if not has_hdr:
-            settings.desired_mode_hdr = settings.desired_mode
+            settings.desired_mode_hdr = DimmingState.UNKNOWN
         return settings
 
 

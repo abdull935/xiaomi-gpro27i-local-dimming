@@ -41,7 +41,8 @@ WL_REGISTRY_OP_BIND = 0
 WL_REGISTRY_EVT_GLOBAL = 0
 WL_REGISTRY_EVT_GLOBAL_REMOVE = 1
 
-# wl_output events
+# wl_output events & requests
+WL_OUTPUT_OP_RELEASE = 3
 WL_OUTPUT_EVT_GEOMETRY = 0
 WL_OUTPUT_EVT_DONE = 2
 WL_OUTPUT_EVT_NAME = 4
@@ -63,6 +64,7 @@ WP_IMG_INFO_EVT_LUMINANCES = 6
 # wp_color_manager_v1 transfer_function enum values indicating HDR
 WP_HDR_TRANSFER_FUNCTIONS = frozenset((
     5,   # ext_linear (scRGB / HDR linear)
+    10,  # ext_srgb (extended-range scRGB / HDR)
     11,  # st2084_pq (HDR10 PQ)
     13,  # hlg (Hybrid Log-Gamma)
 ))
@@ -102,6 +104,7 @@ def build_wl_message(obj_id: int, opcode: int, payload: bytes = b"") -> bytes:
 @dataclass
 class _OutputState:
     global_name: int
+    version: int = 1
     name: str = ""
     make: str = ""
     model: str = ""
@@ -120,6 +123,9 @@ class _ImgInfoPending:
     ref_lum: int = 0
 
 
+_GENERIC_CONNECTOR_LABELS = frozenset(("displayport", "hdmi", "digital", "dvi", "vga", "unknown"))
+
+
 def is_xiaomi_output(
     output: _OutputState,
     target_connector: str = "",
@@ -130,12 +136,19 @@ def is_xiaomi_output(
 
     norm_target = target_connector.split(" (", 1)[0].strip().lower() if target_connector else ""
     out_name = output.name.strip().lower()
-    if norm_target and out_name:
-        if out_name == norm_target:
-            return True
-        return False
 
-    # Never match built-in laptop eDP panels when connector isn't specified yet
+    # Only enforce exact connector-name matching when target_connector is a concrete DRM port
+    # (e.g. "dp-1", "hdmi-a-1"). NVIDIA/non-DRM fallback labels like "DisplayPort (~EDID)"
+    # normalize to generic "displayport" and must fall through to make/model/description matching (#24).
+    is_concrete_drm_target = bool(
+        norm_target
+        and norm_target not in _GENERIC_CONNECTOR_LABELS
+        and ("-" in norm_target or any(ch.isdigit() for ch in norm_target))
+    )
+    if is_concrete_drm_target and out_name:
+        return out_name == norm_target
+
+    # Never match built-in laptop eDP panels when connector isn't a concrete DRM port
     if out_name.startswith("edp"):
         return False
 
@@ -151,6 +164,7 @@ class WaylandWireParser:
         target_connector: str = "",
         on_hdr_changed: Optional[Callable[[bool, str], None]] = None,
     ) -> None:
+        self._lock = threading.RLock()
         self._target_connector = target_connector
         self._on_hdr_changed = on_hdr_changed
 
@@ -165,28 +179,55 @@ class WaylandWireParser:
         self._img_descs: Dict[int, int] = {}                 # wp_image_description_v1 id -> wl_output id
         self._img_infos: Dict[int, _ImgInfoPending] = {}     # wp_image_description_info_v1 id -> pending
         self._kde_outputs: Dict[int, _OutputState] = {}      # kde_output_device_v2 id -> state
+        self._pending_kde_globals: List[Tuple[int, int]] = []  # deferred until initial sync prevents dual bind
         self._global_to_obj: Dict[int, Tuple[str, int]] = {} # global_name -> (kind, obj_id)
 
         self._init_sync_id: Optional[int] = None
+        self._init_sync_done: bool = False
         self._active_protocol: str = "none"
         self._current_is_hdr: Optional[bool] = None
         self._current_output_name: str = ""
+        self._pending_callbacks: List[Tuple[bool, str]] = []
 
     @property
     def current_is_hdr(self) -> Optional[bool]:
-        return self._current_is_hdr
+        with self._lock:
+            return self._current_is_hdr
 
     @property
     def active_protocol(self) -> str:
-        return self._active_protocol
+        with self._lock:
+            return self._active_protocol
 
     @property
     def current_output_name(self) -> str:
-        return self._current_output_name
+        with self._lock:
+            return self._current_output_name
+
+    def _mark_disconnected(self) -> None:
+        with self._lock:
+            self._active_protocol = "none"
+
+    def _flush_callbacks(self) -> None:
+        with self._lock:
+            if not self._pending_callbacks:
+                return
+            cbs = list(self._pending_callbacks)
+            self._pending_callbacks.clear()
+            handler = self._on_hdr_changed
+        if handler is None:
+            return
+        for is_hdr, out_name in cbs:
+            try:
+                handler(is_hdr, out_name)
+            except Exception:
+                pass
 
     def set_target_connector(self, connector: str) -> None:
-        self._target_connector = connector or ""
-        self._reevaluate_tracked_output()
+        with self._lock:
+            self._target_connector = connector or ""
+            self._reevaluate_tracked_output()
+        self._flush_callbacks()
 
     def _alloc_id(self) -> int:
         if self._free_ids:
@@ -254,28 +295,33 @@ class WaylandWireParser:
         if out_name:
             self._current_output_name = out_name
         if prev != is_hdr and self._on_hdr_changed is not None:
-            try:
-                self._on_hdr_changed(is_hdr, self._current_output_name)
-            except Exception:
-                pass
+            self._pending_callbacks.append((is_hdr, self._current_output_name))
 
     def feed(self, data: bytes) -> bytes:
         """Feeds raw Wayland bytes from the socket and returns any outbound reply bytes."""
-        self._rx_buf.extend(data)
-        while len(self._rx_buf) >= 8:
-            obj_id, size_op = struct.unpack_from("<II", self._rx_buf, 0)
-            size = size_op >> 16
-            opcode = size_op & 0xFFFF
-            if size < 8:
-                # Corrupt stream; stop parsing safely
-                self._rx_buf.clear()
-                break
-            if len(self._rx_buf) < size:
-                break
-            payload = bytes(self._rx_buf[8:size])
-            del self._rx_buf[:size]
-            self._dispatch(obj_id, opcode, payload)
-        return self.drain_outbound()
+        with self._lock:
+            self._rx_buf.extend(data)
+            while len(self._rx_buf) >= 8:
+                obj_id, size_op = struct.unpack_from("<II", self._rx_buf, 0)
+                size = size_op >> 16
+                opcode = size_op & 0xFFFF
+                if size < 8:
+                    # Corrupt stream; stop parsing safely
+                    self._rx_buf.clear()
+                    break
+                if len(self._rx_buf) < size:
+                    break
+                payload = bytes(self._rx_buf[8:size])
+                del self._rx_buf[:size]
+                self._dispatch(obj_id, opcode, payload)
+            outbound = self.drain_outbound()
+        self._flush_callbacks()
+        return outbound
+
+    def _bind_kde_output(self, gname: int, ver: int) -> None:
+        kid = self._bind_global(gname, "kde_output_device_v2", min(ver, 26))
+        self._kde_outputs[kid] = _OutputState(global_name=gname, version=min(ver, 26))
+        self._global_to_obj[gname] = ("kde_output", kid)
 
     def _dispatch(self, obj_id: int, op: int, payload: bytes) -> None:
         # 1. wl_display events
@@ -286,13 +332,21 @@ class WaylandWireParser:
                     self._free_ids.append(freed)
             return
 
-        # 2. Initial sync callback
+        # 2. Initial sync callback: decide single authoritative protocol (prevent dual binding, #24)
         if self._init_sync_id is not None and obj_id == self._init_sync_id:
             self._init_sync_id = None
+            self._init_sync_done = True
             if self._cm_id is not None:
+                self._pending_kde_globals.clear()
+                self._kde_outputs.clear()
                 self._active_protocol = "wp_color_manager_v1"
                 for oid in list(self._wl_outputs.keys()):
                     self._attach_cm_output(oid)
+            elif self._pending_kde_globals:
+                for gname, ver in self._pending_kde_globals:
+                    self._bind_kde_output(gname, ver)
+                self._pending_kde_globals.clear()
+                self._active_protocol = "kde_output_device_v2"
             elif self._kde_outputs:
                 self._active_protocol = "kde_output_device_v2"
             return
@@ -306,28 +360,42 @@ class WaylandWireParser:
                 if iface == "wp_color_manager_v1" and self._cm_id is None:
                     self._cm_id = self._bind_global(gname, iface, 1)
                     self._active_protocol = "wp_color_manager_v1"
+                    self._pending_kde_globals.clear()
+                    self._kde_outputs.clear()
                     for oid in list(self._wl_outputs.keys()):
                         self._attach_cm_output(oid)
                 elif iface == "wl_output":
-                    oid = self._bind_global(gname, iface, min(ver, 4))
-                    self._wl_outputs[oid] = _OutputState(global_name=gname)
+                    bound_ver = min(ver, 4)
+                    oid = self._bind_global(gname, iface, bound_ver)
+                    self._wl_outputs[oid] = _OutputState(global_name=gname, version=bound_ver)
                     self._global_to_obj[gname] = ("wl_output", oid)
                     if self._cm_id is not None:
                         self._attach_cm_output(oid)
                 elif iface == "kde_output_device_v2" and self._cm_id is None:
-                    kid = self._bind_global(gname, iface, min(ver, 26))
-                    self._kde_outputs[kid] = _OutputState(global_name=gname)
-                    self._global_to_obj[gname] = ("kde_output", kid)
+                    if not self._init_sync_done and self._init_sync_id is not None:
+                        # Defer binding until initial wl_display.sync completes so wp_color_manager_v1
+                        # announced after kde_output_device_v2 prevents dual binding (#24).
+                        self._pending_kde_globals.append((gname, ver))
+                    else:
+                        self._bind_kde_output(gname, ver)
+                        if self._active_protocol == "none":
+                            self._active_protocol = "kde_output_device_v2"
             elif op == WL_REGISTRY_EVT_GLOBAL_REMOVE and len(payload) >= 4:
                 gname = struct.unpack_from("<I", payload, 0)[0]
+                self._pending_kde_globals = [
+                    (gn, v) for (gn, v) in self._pending_kde_globals if gn != gname
+                ]
                 entry = self._global_to_obj.pop(gname, None)
                 if entry is not None:
                     kind, oid = entry
                     if kind == "wl_output":
                         st = self._wl_outputs.pop(oid, None)
-                        if st is not None and st.cm_out_id is not None:
-                            self._cm_outs.pop(st.cm_out_id, None)
-                            self._queue(st.cm_out_id, WP_CM_OUT_OP_DESTROY)
+                        if st is not None:
+                            if st.cm_out_id is not None:
+                                self._cm_outs.pop(st.cm_out_id, None)
+                                self._queue(st.cm_out_id, WP_CM_OUT_OP_DESTROY)
+                            if st.version >= 3:
+                                self._queue(oid, WL_OUTPUT_OP_RELEASE)
                     elif kind == "kde_output":
                         self._kde_outputs.pop(oid, None)
             return
@@ -380,6 +448,10 @@ class WaylandWireParser:
                 self._img_descs.pop(pending.img_desc_id, None)
                 self._queue(pending.img_desc_id, WP_IMG_DESC_OP_DESTROY)
 
+                # In Wayland color-management-v1, KWin (Plasma 6.3+) describes HDR outputs using
+                # either an HDR transfer function (st2084_pq/hlg/ext_linear/ext_srgb) OR its
+                # desktop blending curve (gamma22/srgb) with extended HDR luminance headroom
+                # (max_lum > ref_lum, whereas SDR outputs report max_lum == ref_lum).
                 is_hdr = (
                     (pending.tf_named in WP_HDR_TRANSFER_FUNCTIONS)
                     or (pending.max_lum > 0 and pending.ref_lum > 0 and pending.max_lum > int(pending.ref_lum * 1.15))
@@ -389,8 +461,8 @@ class WaylandWireParser:
                     self._update_output_hdr(out, is_hdr)
             return
 
-        # 8. kde_output_device_v2 events (fallback when wp_color_manager_v1 is absent)
-        if obj_id in self._kde_outputs:
+        # 8. kde_output_device_v2 events (strictly fallback when wp_color_manager_v1 is absent)
+        if self._cm_id is None and obj_id in self._kde_outputs:
             st = self._kde_outputs[obj_id]
             if op == KDE_OUT_EVT_GEOMETRY and len(payload) >= 24:
                 st.make, off = read_wl_string(payload, 20)
@@ -428,6 +500,7 @@ class WaylandHdrWatcher:
             target_connector=target_connector,
             on_hdr_changed=on_hdr_changed,
         )
+        self._fd_lock = threading.Lock()
         self._sock: Optional[socket.socket] = None
         self._wake_r: Optional[int] = None
         self._wake_w: Optional[int] = None
@@ -456,6 +529,9 @@ class WaylandHdrWatcher:
         if not os.path.exists(sock_path):
             return False
 
+        sock: Optional[socket.socket] = None
+        wake_r: Optional[int] = None
+        wake_w: Optional[int] = None
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.connect(sock_path)
@@ -464,22 +540,35 @@ class WaylandHdrWatcher:
             if initial_tx:
                 sock.sendall(initial_tx)
         except OSError:
-            try:
-                sock.close()
-            except Exception:
-                pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            if wake_r is not None:
+                try:
+                    os.close(wake_r)
+                except OSError:
+                    pass
+            if wake_w is not None:
+                try:
+                    os.close(wake_w)
+                except OSError:
+                    pass
             return False
 
-        self._sock = sock
-        self._wake_r = wake_r
-        self._wake_w = wake_w
+        with self._fd_lock:
+            self._sock = sock
+            self._wake_r = wake_r
+            self._wake_w = wake_w
         self._thread = threading.Thread(target=self._run_loop, name="xiaomi-wl-hdr", daemon=True)
         self._thread.start()
         return True
 
     def _run_loop(self) -> None:
-        sock = self._sock
-        wake_r = self._wake_r
+        with self._fd_lock:
+            sock = self._sock
+            wake_r = self._wake_r
         if sock is None or wake_r is None:
             return
 
@@ -507,36 +596,41 @@ class WaylandHdrWatcher:
         except OSError:
             pass
         finally:
+            self._parser._mark_disconnected()
             self._cleanup_fds()
 
     def _cleanup_fds(self) -> None:
-        if self._sock is not None:
+        with self._fd_lock:
+            sock, self._sock = self._sock, None
+            wake_r, self._wake_r = self._wake_r, None
+            wake_w, self._wake_w = self._wake_w, None
+        if sock is not None:
             try:
-                self._sock.close()
+                sock.close()
             except OSError:
                 pass
-            self._sock = None
-        if self._wake_r is not None:
+        if wake_r is not None:
             try:
-                os.close(self._wake_r)
+                os.close(wake_r)
             except OSError:
                 pass
-            self._wake_r = None
-        if self._wake_w is not None:
+        if wake_w is not None:
             try:
-                os.close(self._wake_w)
+                os.close(wake_w)
             except OSError:
                 pass
-            self._wake_w = None
 
     def stop(self) -> None:
         self._stopped = True
-        if self._wake_w is not None:
+        with self._fd_lock:
+            wake_w = self._wake_w
+        if wake_w is not None:
             try:
-                os.write(self._wake_w, b"x")
+                os.write(wake_w, b"x")
             except OSError:
                 pass
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
-            self._thread = None
+        thread = self._thread
+        self._thread = None
+        if thread is not None:
+            thread.join(timeout=1.0)
         self._cleanup_fds()

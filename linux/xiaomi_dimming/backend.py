@@ -13,6 +13,8 @@ import fcntl
 import glob
 import json
 import os
+import stat
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -304,7 +306,13 @@ class LinuxI2cSession:
         for path in bus_paths:
             bus_name = os.path.basename(path)
             is_display, gpu_vendor, conn_hint = _inspect_i2c_sysfs(bus_name)
-            if not explicit_bus and not is_display:
+            if not is_display:
+                if explicit_bus:
+                    return (
+                        None,
+                        f"Refusing to probe non-display I2C bus '{path}' "
+                        "(not a GPU/DRM display adapter; refusing SMBus/SPD traffic).",
+                    )
                 continue
 
             probed_display_buses += 1
@@ -393,18 +401,65 @@ class LinuxI2cSession:
 # Per-Session Runtime State Store (for CLI OSD-Off Handoff Across Invocations)
 # =========================================================================
 
-def get_runtime_dir() -> Path:
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg and os.path.isdir(xdg):
-        base = Path(xdg) / "xiaomi-dimming"
-    else:
-        base = Path(f"/tmp/xiaomi-dimming-{os.getuid()}")
-    base.mkdir(parents=True, exist_ok=True)
+def _is_safe_private_dir(path: Path, uid: int) -> bool:
+    """Verifies via lstat that path is a real directory (not a symlink) owned by uid
+    with no group/other permissions (0o077 == 0).
+    """
     try:
-        os.chmod(base, 0o700)
+        st = os.lstat(str(path))
     except OSError:
-        pass
-    return base
+        return False
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        return False
+    if st.st_uid != uid:
+        return False
+    if (st.st_mode & 0o077) != 0:
+        try:
+            os.chmod(str(path), 0o700)
+            st = os.lstat(str(path))
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077) != 0:
+            return False
+    return True
+
+
+def _ensure_private_user_dir(path: Path, uid: int) -> bool:
+    try:
+        if path.exists() or path.is_symlink():
+            return _is_safe_private_dir(path, uid)
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        return _is_safe_private_dir(path, uid)
+    except OSError:
+        return False
+
+
+def get_runtime_dir() -> Path:
+    uid = os.getuid()
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        try:
+            xdg_path = Path(xdg)
+            st = os.lstat(str(xdg_path))
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and not stat.S_ISLNK(st.st_mode)
+                and st.st_uid == uid
+                and (st.st_mode & 0o022) == 0
+            ):
+                candidate = xdg_path / "xiaomi-dimming"
+                if _ensure_private_user_dir(candidate, uid):
+                    return candidate
+        except OSError:
+            pass
+
+    # Never fall back to world-writable /tmp; use a private per-user directory under XDG_CACHE_HOME.
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    cache_root = Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")
+    fallback = cache_root / "xiaomi-dimming" / "run"
+    if not _ensure_private_user_dir(fallback, uid):
+        raise PermissionError(f"Unsafe or unwritable runtime directory: {fallback}")
+    return fallback
 
 
 class PwmHandoffStateStore:
@@ -436,17 +491,33 @@ class PwmHandoffStateStore:
         if data.get(key, False) == value:
             return
         data[key] = value
+        tmp_path: Optional[str] = None
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data), encoding="utf-8")
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(self._path.parent),
+                prefix=".state.",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                tmp_path = tf.name
+                tf.write(json.dumps(data))
             try:
-                os.chmod(tmp, 0o600)
+                os.chmod(tmp_path, 0o600)
             except OSError:
                 pass
-            os.replace(tmp, self._path)
+            os.replace(tmp_path, self._path)
+            tmp_path = None
         except OSError:
             pass
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
 
 # =========================================================================
@@ -972,6 +1043,10 @@ class DimmingEngine:
                     if ok_conf:
                         self._has_confirmed_42c_preserved = True
                         self._confirmed_42c_preserved_bits = conf42c & 0xFB
+                        # Safe state.json clearing (#12/#28, 0 extra DDC reads): clear pwm_handoff ONLY
+                        # when hardware directly confirms RIU 0x042C bit 2 == 0 (Global-PWM restored).
+                        if (conf42c & 0x04) == 0 and self._get_entered_ld_from_pwm(s):
+                            self._set_entered_ld_from_pwm(s, False)
 
         return snap
 
@@ -1364,24 +1439,30 @@ class DimmingEngine:
         if not self._get_entered_ld_from_pwm(s):
             return snap
 
+        if snap.state == DimmingState.UNKNOWN:
+            raise DdcTimeoutException("Monitor returned UNKNOWN state during HDR -> SDR PWM restore.")
+
         if snap.state != DimmingState.OFF:
             # LD is still active in SDR: sync SC2E_4B from SDR VCP 0x10 LUT (keep 0x042C bit 2 = 1).
             ok_bri, max_bri, cur_bri, _ = self.try_read_vcp(s, 0x10, deadline, stats)
-            if ok_bri:
-                ok4b, pre4b = self.try_read_reg_bound(
-                    s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, deadline, stats
-                )
-                if ok4b:
-                    brightness_pct = (
-                        (cur_bri * 100 + (max_bri // 2)) // max_bri
-                        if (max_bri > 0 and max_bri != 100)
-                        else cur_bri
-                    )
-                    target4b = DdcCommandPolicy.compute_ld_global_strength(brightness_pct)
-                    if pre4b != target4b:
-                        self.try_write_reg_verified(
-                            s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, target4b, pre4b, deadline, stats
-                        )
+            if not ok_bri:
+                raise DdcTimeoutException("Timed out reading VCP 0x10 brightness during HDR -> SDR restore.")
+            ok4b, pre4b = self.try_read_reg_bound(
+                s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, deadline, stats
+            )
+            if not ok4b:
+                raise DdcTimeoutException("Timed out reading SC2E_4B during HDR -> SDR restore.")
+            brightness_pct = (
+                (cur_bri * 100 + (max_bri // 2)) // max_bri
+                if (max_bri > 0 and max_bri != 100)
+                else cur_bri
+            )
+            target4b = DdcCommandPolicy.compute_ld_global_strength(brightness_pct)
+            if pre4b != target4b:
+                if not self.try_write_reg_verified(
+                    s, DdcCommandPolicy.REG_GLOBAL_STRENGTH, target4b, pre4b, deadline, stats
+                ):
+                    raise DdcTimeoutException("Timed out restoring SC2E_4B SDR brightness after HDR exit.")
             return snap
 
         ok42c, raw42c = self.try_read_reg_bound(s, DdcCommandPolicy.REG_BL_MODE_GPIO, deadline, stats)
@@ -1443,10 +1524,6 @@ class SessionManager:
             if self._allow_unknown_firmware == allow:
                 return
             self._allow_unknown_firmware = allow
-            self._close_session_locked()
-
-    def invalidate(self, _reason: str = "") -> None:
-        with self._sync:
             self._close_session_locked()
 
     def _close_session_locked(self) -> None:

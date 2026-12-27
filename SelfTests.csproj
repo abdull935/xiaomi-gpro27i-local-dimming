@@ -31,6 +31,7 @@
     <Compile Include="src\DiagnosticsLog.cs" />
     <Compile Include="src\MonitorBackend.cs" />
     <Compile Include="src\CliRunner.cs" />
+    <Compile Include="src\UpdateChecker.cs" />
     <Compile Include="tests\FakeMonitor.cs" />
     <Compile Include="tests\SelfTests.cs" />
   </ItemGroup>

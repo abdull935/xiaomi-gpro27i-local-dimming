@@ -17,7 +17,7 @@ This tool uses the monitor's MediaTek/MStar `CMD 0xCC` Table #1 DDC/CI scaler re
 - **Lightweight, Silent System-Tray Utility (Windows & Linux)** — Lives quietly in your system tray (~1–2 MB idle RAM on Windows, 0% idle CPU) with crisp 64×64 icons, Dark/Light themes, 4K & multi-monitor DPI scaling, and settings tucked cleanly under **Settings ▸**. Never opens a window on boot, never steals focus from fullscreen games, and keeps routine notifications off by default.
 - **All Major GPUs on Windows & Linux** — Hardware-verified on **AMD**, **NVIDIA**, and **Intel** (Windows `atiadlxx.dll` / `nvapi64.dll` / `ControlLib.dll` and Linux `/dev/i2c-*` `I2C_RDWR`).
 - **Fast, Glitch-Free Switching** — Pre-warms the read-only firmware gate silently on launch/wake and uses staged, verified register ordering so switching works smoothly whether monitor OSD Local Dimming is **On or Off** (no blinding brightness bug and no dark-flash glitches).
-- **Separate SDR & HDR Memory for Enforce Mode (Windows)** — Enable **Settings ▸ Enforce Chosen Mode** and the app remembers your preferred mode **independently for SDR and HDR** (zero extra checkboxes). Pressing `Win + Alt + B` automatically switches between your saved SDR and HDR modes, and leaving Enforce Mode **off** sends **zero background DDC/CI traffic** on fullscreen game launches.
+- **Separate SDR & HDR Memory for Enforce Mode (Windows & Linux)** — Enable **Settings ▸ Enforce Chosen Mode** and the app remembers your preferred mode **independently for SDR and HDR** (zero extra checkboxes). Switching between SDR and HDR automatically applies your saved mode for each range, and leaving Enforce Mode **off** sends **zero background DDC/CI traffic** on fullscreen game launches.
 - **Custom Global Hotkey Recorder (Windows)** — Default `Ctrl + Alt + F11`, plus presets and a live **Settings ▸ Global Hotkey ▸ Custom...** recorder supporting any `Ctrl/Alt/Shift + key` or `F1–F24` combo with real-time Windows conflict detection.
 - **Zero-`pip` Linux CLI & Native Tray GUI** — Ships two standalone executable bundles: **`xiaomi-dimming-linux`** (~25 KB pure Python 3 stdlib CLI) and **`xiaomi-dimming-linux-gui`** (~47 KB native D-Bus `StatusNotifierItem` tray GUI at ~20 MB RAM / 0% idle CPU, with automatic fallback for GNOME, KDE, XFCE, Waybar, Hyprland, and X11). See [linux/README.md](linux/README.md) for Linux setup details.
 - **Zero EEPROM Wear** — Talks exclusively to volatile hardware registers (`SC2E` + `RIU 0x042C` bit 2), never touches flash/EEPROM, never locks the OSD, and preserves your Brightness setting.
@@ -34,13 +34,13 @@ This tool uses the monitor's MediaTek/MStar `CMD 0xCC` Table #1 DDC/CI scaler re
    - **Blue sunburst** = Communicating with monitor
    - **Red `!` badge** = Error (hover or right-click to see the exact reason, or click **Copy Diagnostics**)
 3. Press **`Ctrl + Alt + F11`** (or **left-click** the tray icon) to toggle **Off ↔ High**.
-4. Right-click the tray icon to choose **High / Medium / Low / Off**, or open **Settings ▸** to configure **Toggle Target**, **Global Hotkey**, **Left-Click Action**, **Enforce Chosen Mode**, **Light / Dark Theme**, **Start with Windows**, or **Copy Diagnostics**.
+4. Right-click the tray icon to choose **High / Medium / Low / Off**, or open **Settings ▸** to configure **Toggle Target** (`High` / `Medium` / `Low`), **Global Hotkey**, **Left-Click Action**, **Enforce Chosen Mode**, **Light / Dark Theme**, **Start with Windows**, **Copy Diagnostics**, or **Check for Updates...**.
 
 > [!TIP]
 > **Recommended setup:** Due to a limitation in the monitor's firmware (brightness controls don't update live while Local Dimming is forced on from OSD-Off), leave **Local Dimming = High** in your monitor's OSD, control it from this app, and turn **Settings ▸ Enforce Chosen Mode** on. That way SDR and HDR switch automatically and monitor brightness works live at all times.
 
 > **Intel GPU users on Windows (short note):**
-> Intel's Windows graphics driver requires Administrator privileges for DDC/CI writes. Just double-click `XiaomiDimming.exe`, right-click the tray icon and click **Restart as Administrator** once, then tick **Settings ▸ Start with Windows** — after that it launches automatically on every reboot with **no UAC popups**. *(AMD, NVIDIA, and Linux users do not need Admin.)*
+> Intel's Windows graphics driver requires Administrator privileges for DDC/CI writes. Just double-click `XiaomiDimming.exe`, right-click the tray icon and click **Restart as Administrator** once, then tick **Settings ▸ Start with Windows** — the app copies itself to a protected `C:\Program Files\XiaomiDimming\XiaomiDimming.exe` location and registers an elevated logon task so it launches automatically on every reboot with **no UAC popups**. *(AMD, NVIDIA, and Linux users do not need Admin.)*
 
 ### Linux (`xiaomi-dimming-linux-gui` & `xiaomi-dimming-linux`)
 Download either single-file bundle from [Releases](../../releases) (zero `pip` packages required):
@@ -75,7 +75,7 @@ You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (appe
 .\XiaomiDimming.exe probe  | Out-Host        # Full read-only EDID, VCP, panel ID & firmware gate diagnostics
 .\XiaomiDimming.exe probe --json | Out-Host  # Machine-readable JSON output
 .\XiaomiDimming.exe status | Out-Host        # Read current hardware state & SC2E registers (read-only)
-.\XiaomiDimming.exe toggle | Out-Host        # Flip Off <-> High (or Medium, based on Toggle Target)
+.\XiaomiDimming.exe toggle | Out-Host        # Flip Off <-> High (or Medium/Low, based on Toggle Target)
 .\XiaomiDimming.exe high   | Out-Host        # Switch to High
 .\XiaomiDimming.exe medium | Out-Host        # Switch to Medium
 .\XiaomiDimming.exe low    | Out-Host        # Switch to Low
@@ -100,7 +100,7 @@ You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (appe
 | Component | Status | Notes |
 |---|---|---|
 | **Monitor** | **Xiaomi G Pro 27i (`XMI27B2`) & Redmi G Pro 27 CN (`XMIB015`)** | Strictly verified by 12-byte EDID header (`00 FF FF FF FF FF FF 00 61 A9 B2 27` or `15 B0`) |
-| **Firmware** | **Verified on `1.0.0.7` (`XMI27B2`) & `1.0.19` (`XMIB015`)** | Only EDID + firmware fingerprints listed in `KnownFirmware.VerifiedProfiles` allow writes. All other firmware runs in **read-only mode** (`probe` / `status` only). Escape hatch: `allow_unknown_firmware=true` in config (skips VCP/EDID fingerprint only — never skips panel string or `SC2E` sanity checks). |
+| **Firmware** | **Verified on `1.0.0.7` (`XMI27B2`) & `1.0.12` / `1.0.19` (`XMIB015`)** | Only EDID + firmware fingerprints listed in `KnownFirmware.VerifiedProfiles` allow writes. All other firmware runs in **read-only mode** (`probe` / `status` only). Escape hatch: `allow_unknown_firmware=true` in config (skips VCP/EDID fingerprint only — never skips panel string or `SC2E` sanity checks). |
 | **AMD GPUs** | **Hardware-verified** | Windows (`atiadlxx.dll`, RX 9070 XT DP 180Hz & HDMI) & Linux (`amdgpu` `/dev/i2c-*`) |
 | **NVIDIA GPUs** | **Hardware-verified** | Windows (`nvapi64.dll`, RTX 3070 DP) & Linux (`nvidia`/`nouveau` `/dev/i2c-*`) |
 | **Intel GPUs** | **Hardware-verified** | Windows (`ControlLib.dll` IGCL, 11th-gen+ Core iGPU & Arc — click **Restart as Administrator** once + tick **Start with Windows**) & Linux (`i915`/`xe` `/dev/i2c-*`, no root needed) |
@@ -118,9 +118,9 @@ You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (appe
 
 This utility was **self-reviewed** (not externally audited); see **[SECURITY.md](SECURITY.md)** for the full threat model, non-bypassable command allowlist (`DdcCommandPolicy`), and what is never sent. Key points:
 
-- **Pure user-mode .NET 4.8 x64 binary (`asInvoker`) & stdlib Python 3 Linux bundles** — zero kernel drivers (no `WinRing0.sys`), zero process memory access/injection, zero `SetWindowsHookEx` hooks, zero screen overlays, zero network traffic.
+- **Pure user-mode .NET 4.8 x64 binary (`asInvoker`) & stdlib Python 3 Linux bundles** — zero kernel drivers (no `WinRing0.sys`), zero process memory access/injection, zero `SetWindowsHookEx` hooks, zero screen overlays, zero background or automatic network traffic (only an optional manual **Check for Updates...** button on Windows that queries GitHub's latest release tag and opens the official Releases page if you choose).
 - **Anti-DLL Hijacking** — loads `atiadlxx.dll`, `nvapi64.dll`, and `ControlLib.dll` strictly from `C:\Windows\System32` via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
-- **Transparent source & 59 automated safety tests** — dependency-free C# source in [`src/`](src/) (**28 Windows self-tests** in [`tests/`](tests/)) and Python source in [`linux/`](linux/) (**31 Linux unit tests** in [`linux/tests/`](linux/tests/)).
+- **Transparent source & 63 automated safety tests** — dependency-free C# source in [`src/`](src/) (**30 Windows self-tests** in [`tests/`](tests/)) and Python source in [`linux/`](linux/) (**33 Linux unit tests** in [`linux/tests/`](linux/tests/)).
 
 > **Windows SmartScreen note:** Because this is a free, open-source, unsigned binary (no EV code-signing certificate), Windows Defender SmartScreen may warn on first download. You can inspect [`src/`](src/) and build locally.
 >

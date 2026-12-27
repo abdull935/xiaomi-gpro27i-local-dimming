@@ -176,9 +176,21 @@ namespace XiaomiDimming
                         stderr.WriteLine("Measured registers: [" + res.Snapshot.FormatRegisters() + "]");
                 }
 
-                if (res.Success && isWriteCmd && notifyTrayOnChange != null)
+                if (res.Success && isWriteCmd)
                 {
-                    notifyTrayOnChange();
+                    // Keep Enforce Mode's saved SDR/HDR target synced with real CLI writes (#33).
+                    if (mgr == null && settings != null && res.State != DimmingState.Unknown)
+                    {
+                        try
+                        {
+                            bool isHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
+                            settings.SetDesiredMode(isHdr, res.State);
+                            settings.Save();
+                        }
+                        catch { }
+                    }
+                    if (notifyTrayOnChange != null)
+                        notifyTrayOnChange();
                 }
 
                 return res.Success ? 0 : ExitCodeForError(res.ErrorKind);
@@ -197,7 +209,7 @@ namespace XiaomiDimming
             w.WriteLine("Commands:");
             w.WriteLine("  status   Read current hardware Local Dimming mode & SC2E registers (read-only)");
             w.WriteLine("  probe    Full read-only monitor, EDID, VCP, panel ID & firmware gate diagnostics");
-            w.WriteLine("  toggle   Flip Off <-> High (or Medium, based on Toggle Target setting)");
+            w.WriteLine("  toggle   Flip Off <-> High (or Medium/Low, based on Toggle Target setting)");
             w.WriteLine("  high     Switch Local Dimming to High");
             w.WriteLine("  medium   Switch Local Dimming to Medium");
             w.WriteLine("  low      Switch Local Dimming to Low");

@@ -1,4 +1,4 @@
-# Xiaomi G Pro 27i — Linux CLI & Tray GUI (v1.3.1)
+# Xiaomi G Pro 27i — Linux CLI & Tray GUI (v1.3.2)
 
 Zero-`pip` Python 3 Linux port of the Windows **Xiaomi G Pro 27i (`XMI27B2`)** and **Redmi G Pro 27 CN (`XMIB015`)** Mini LED Local Dimming controller.
 
@@ -37,7 +37,7 @@ chmod +x xiaomi-dimming-linux-gui
 Features:
 - **Silent on boot** — lives in your system tray (shown as `Xiaomi Dimming` in System Monitor, ~20 MB PSS, 0% idle CPU, zero background polling timers).
 - **Dynamic circular tray icons:** amber sunburst = ON, gray slashed circle = OFF, blue = busy, red = error.
-- **Left-click & compact menu:** left-clicking toggles **Off ↔ High/Medium** (400 ms debounced); right-clicking opens the native desktop menu with live status header (`OFF · HDMI-A-1 · Intel`), `Toggle (Off <-> High/Medium)`, `High / Medium / Low / Off`, `Settings ▸` (`Toggle Target`, `Start on Login` via `~/.config/autostart/xiaomi-dimming.desktop`, `Copy Diagnostics`, `How to Bind Global Hotkey...`), and clean `Exit` (waits for any in-flight DDC/CI operation to finish).
+- **Left-click & compact menu:** left-clicking toggles **Off ↔ High / Medium / Low** (400 ms debounced); right-clicking opens the native desktop menu with live status header (`OFF · HDMI-A-1 · Intel`), `Toggle (Off <-> High/Medium/Low)`, `High / Medium / Low / Off`, `Settings ▸` (`Toggle Target: High / Medium / Low`, `Enforce Chosen Mode` with separate SDR/HDR memory via event-driven Wayland HDR + D-Bus wake listeners at 0% idle CPU, `Start on Login` via `~/.config/autostart/xiaomi-dimming.desktop`, `Copy Diagnostics`, `How to Bind Global Hotkey...`), and clean `Exit` (waits for any in-flight DDC/CI operation to finish).
 - **Auto-detects the best tray backend:** native `Gio` D-Bus `StatusNotifierItem` (zero GTK3 loaded at idle) → `AyatanaAppIndicator3` → `AppIndicator3` → `Gtk.StatusIcon` (X11/XFCE) → `PyQt6/PySide6/PyQt5 QSystemTrayIcon` → compact popup window fallback if no tray host is present (e.g. stock GNOME without the AppIndicator extension).
 - **CLI passthrough:** `./xiaomi-dimming-linux-gui probe` / `status` / `toggle` / `high` / `medium` / `low` / `off` also work directly from the terminal.
 
@@ -115,6 +115,8 @@ Produces deterministic, executable single-file zipapps (sorted ZIP entries + fix
 
 ## Running Automated Unit Tests (Headless CI-Safe)
 
+Runs all **33 Linux unit tests** (protocol, safety gate, Wayland HDR/Enforce, and headless tray GUI):
+
 ```bash
-python3 -m unittest discover -s linux/tests -v
+PYTHONPATH=linux python3 -m unittest discover -s linux/tests -v
 ```

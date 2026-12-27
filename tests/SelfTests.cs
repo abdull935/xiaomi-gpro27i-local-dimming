@@ -825,6 +825,11 @@ namespace XiaomiDimming
                 Assert(loaded.EnforceMode && loaded.DesiredMode == DimmingState.Medium, "Loaded enforce/desired");
                 Assert(loaded.LeftClick == LeftClickAction.Menu, "Loaded left_click");
                 Assert(loaded.AllowUnknownFirmware, "Loaded allow_unknown_firmware");
+
+                def.ToggleTarget = DimmingState.Low;
+                def.SaveTo(tmpPath);
+                var loadedLow = AppSettings.LoadFrom(tmpPath);
+                Assert(loadedLow.ToggleTarget == DimmingState.Low, "Loaded target Low");
             }
             finally
             {
@@ -936,12 +941,12 @@ namespace XiaomiDimming
             Assert(EdidVerifier.FormatPnpId(edidOther) == "XMI9999", "Expected XMI9999 diagnostic decode");
             Assert(EdidVerifier.MatchSupportedModel(edidOther) == null, "Unknown Xiaomi product must not match");
 
-            // XMIB015 (Redmi G Pro 27 CN, 1.0.19) is verified in VerifiedProfiles and must pass the gate & switch cleanly
+            // XMIB015 (Redmi G Pro 27 CN, 1.0.12 / 1.0.19) is verified in VerifiedProfiles and must pass the gate & switch cleanly
             var fakeCn = new FakeMonitor(2001) { EdidModel = "XMIB015" };
             var engCn = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep);
 
             var gateCn = engCn.EvaluateFirmwareGate(fakeCn, new Deadline(3000), new OpStats());
-            Assert(gateCn.Passed && gateCn.EdidModel == "XMIB015" && gateCn.MatchedProfileName == "Redmi G Pro 27 1.0.19",
+            Assert(gateCn.Passed && gateCn.EdidModel == "XMIB015" && gateCn.MatchedProfileName == "Redmi G Pro 27 1.0.12 / 1.0.19",
                 "XMIB015 must pass verified firmware gate");
             var snapCn = engCn.SetMode(fakeCn, DimmingState.High, new Deadline(3000), new OpStats());
             Assert(snapCn.State == DimmingState.High, "XMIB015 SetMode(High) must succeed");
@@ -1392,6 +1397,39 @@ namespace XiaomiDimming
                 "Command path with spaces must be XML-quoted");
             string spacedExtracted = StartupTaskHelper.ExtractCommandFromTaskXml(spacedXml).Trim('"');
             Assert(spacedExtracted == spacedExe, "Spaced path round-trip mismatch: " + spacedExtracted);
+
+            // Stage 1 security guardrails: elevated tasks MUST only accept locked %ProgramFiles% .exe paths
+            string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            Assert(StartupTaskHelper.IsSecureElevatedExecutablePath(Path.Combine(pf, @"XiaomiDimming\XiaomiDimming.exe")),
+                "Program Files path must be accepted for elevated task");
+            Assert(!StartupTaskHelper.IsSecureElevatedExecutablePath(@"C:\Users\Alex\Downloads\XiaomiDimming.exe"),
+                "User Downloads path must be rejected for elevated task");
+            Assert(!StartupTaskHelper.IsSecureElevatedExecutablePath(pf + @"Evil\XiaomiDimming.exe"),
+                "Prefix-spoofed Program FilesEvil path must be rejected");
+            Assert(!StartupTaskHelper.IsSecureElevatedExecutablePath(Path.Combine(pf, @"XiaomiDimming\..\..\Users\Alex\XiaomiDimming.exe")),
+                "Traversal outside Program Files must be rejected");
+            Assert(!StartupTaskHelper.IsSecureElevatedExecutablePath(Path.Combine(pf, @"XiaomiDimming\script.bat")),
+                "Non-.exe path must be rejected");
+            Assert(!StartupTaskHelper.CreateOrUpdateTask(user, @"C:\Users\Alex\Downloads\XiaomiDimming.exe"),
+                "CreateOrUpdateTask must refuse user-writable executable path");
+
+            // Cross-privilege current-user mutex factory round-trip (Local\ namespace compatibility)
+            bool mtxCreated;
+            string testMtxName = @"Local\XiaomiGPro27iSelfTestMutex_" + Guid.NewGuid().ToString("N");
+            using (var m1 = DdcMutexFactory.OpenOrCreateCurrentUserMutex(testMtxName, false, out mtxCreated))
+            {
+                Assert(m1 != null && mtxCreated, "Expected fresh current-user mutex creation");
+                Assert(m1.WaitOne(1000), "Must acquire fresh current-user mutex");
+                try
+                {
+                    bool mtxCreated2;
+                    using (var m2 = DdcMutexFactory.OpenOrCreateCurrentUserMutex(testMtxName, false, out mtxCreated2))
+                    {
+                        Assert(m2 != null && !mtxCreated2, "Expected opening existing current-user mutex");
+                    }
+                }
+                finally { m1.ReleaseMutex(); }
+            }
         }
 
         // =====================================================================
@@ -1535,9 +1573,141 @@ namespace XiaomiDimming
             }
         }
 
+        // =====================================================================
+        // Test 29: Stage 2 Rollback Safety, Atomic Config & Bounded Log Tail
+        // =====================================================================
+        private static void TestStage2RollbackAndStability()
+        {
+            // A. Controlled bit masks match DdcCommandPolicy.CheckWrite exactly (#7)
+            Assert(DdcCommandPolicy.GetControlledBitMask(DdcCommandPolicy.REG_ENABLE) == 0x40, "SC2E_8C mask must be 0x40");
+            Assert(DdcCommandPolicy.GetControlledBitMask(DdcCommandPolicy.REG_GAIN_LO) == 0xF0, "SC2E_78 mask must be 0xF0");
+            Assert(DdcCommandPolicy.GetControlledBitMask(DdcCommandPolicy.REG_GAIN_HI) == 0x01, "SC2E_79 mask must be 0x01");
+            Assert(DdcCommandPolicy.GetControlledBitMask(DdcCommandPolicy.REG_PARAM2) == 0x0F, "SC2E_3E mask must be 0x0F");
+            Assert(DdcCommandPolicy.GetControlledBitMask(DdcCommandPolicy.REG_BL_MODE_GPIO) == 0x04, "0x042C mask must be 0x04");
+            Assert(DdcCommandPolicy.GetControlledBitMask(DdcCommandPolicy.REG_GLOBAL_STRENGTH) == 0xFF, "SC2E_4B mask must be 0xFF");
+
+            // B. Failed SC2E_4B write when already in target LD state MUST NOT silently return success (#6)
+            string tmpFlag = Path.Combine(Path.GetTempPath(), "xiaomi_stage2_rb_" + Guid.NewGuid().ToString("N") + ".flag");
+            try
+            {
+                long boot = 500000000000000000L;
+                File.WriteAllText(tmpFlag, boot.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                var fake = new FakeMonitor(2901);
+                fake.Regs[DdcCommandPolicy.REG_STRENGTH] = 0xFF;
+                fake.Regs[DdcCommandPolicy.REG_ENABLE]   = 0x40;
+                fake.Regs[DdcCommandPolicy.REG_GAIN_LO]  = 0xF3;
+                fake.Regs[DdcCommandPolicy.REG_GAIN_HI]  = 0x24;
+                fake.Regs[DdcCommandPolicy.REG_PARAM2]   = 0x88;
+                fake.Regs[DdcCommandPolicy.REG_FLOOR1]   = 0x00;
+                fake.Regs[DdcCommandPolicy.REG_FLOOR2]   = 0x00;
+                fake.VcpBrightness = 100; // Target SC2E_4B = 0xFF
+                fake.Regs[DdcCommandPolicy.REG_BL_MODE_GPIO] = 0xF5;
+                fake.Regs[DdcCommandPolicy.REG_GLOBAL_STRENGTH] = 0x2E; // Needs brightness update to 0xFF
+                fake.ForceWriteFailAddress = DdcCommandPolicy.REG_GLOBAL_STRENGTH; // Fail SC2E_4B write!
+
+                var eng = new DimmingEngine(new AdaptiveProbeOrPrimeBufferPrimer(), KnownFirmware.VerifiedProfiles, false, NoSleep, tmpFlag, () => boot, () => true);
+                eng.RollbackBudgetMs = 80;
+                eng.PostRollbackMeasureBudgetMs = 80;
+
+                bool threw = false;
+                try
+                {
+                    eng.SetMode(fake, DimmingState.High, new Deadline(120), new OpStats());
+                }
+                catch (DdcTimeoutException) { threw = true; }
+                catch (PartialStateException) { threw = true; }
+                Assert(threw, "Failed SC2E_4B write MUST throw (never silently return success when SC2E regs already match target)");
+            }
+            finally
+            {
+                try { if (File.Exists(tmpFlag)) File.Delete(tmpFlag); } catch { }
+            }
+
+            // C. Atomic AppSettings.SaveTo round-trip leaves no leftover .tmp files (#22)
+            string tmpDir = Path.Combine(Path.GetTempPath(), "xiaomi_stage2_cfg_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tmpDir);
+                string cfg = Path.Combine(tmpDir, "config.txt");
+                var s = new AppSettings { EnforceMode = true, DesiredModeSdr = DimmingState.Off, DesiredModeHdr = DimmingState.High };
+                s.SaveTo(cfg);
+                s.DesiredModeSdr = DimmingState.Low;
+                s.SaveTo(cfg);
+                var reloaded = AppSettings.LoadFrom(cfg);
+                Assert(reloaded.EnforceMode && reloaded.DesiredModeSdr == DimmingState.Low && reloaded.DesiredModeHdr == DimmingState.High,
+                    "Atomic SaveTo round-trip failed");
+                Assert(Directory.GetFiles(tmpDir, "*.tmp").Length == 0, "Atomic SaveTo leaked .tmp file");
+
+                // D. DiagnosticsLog.GetLastLines reads bounded tail cleanly on >64KB file (#23)
+                string bigLog = Path.Combine(tmpDir, "big.log");
+                using (var sw = new StreamWriter(bigLog, false, System.Text.Encoding.UTF8))
+                {
+                    for (int n = 0; n < 1500; n++)
+                        sw.WriteLine("LINE_" + n.ToString("D4") + "_" + new string('X', 60));
+                }
+                var log = new DiagnosticsLog(bigLog, 1024 * 1024);
+                string[] tail = log.GetLastLines(5);
+                Assert(tail.Length == 5 && tail[0].StartsWith("LINE_1495_") && tail[4].StartsWith("LINE_1499_"),
+                    "Bounded GetLastLines tail mismatch");
+            }
+            finally
+            {
+                try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        // =====================================================================
+        // Test 30: UpdateChecker Offline JSON, SemVer & URL Allowlist Safety
+        // =====================================================================
+        private static void TestUpdateCheckerOffline()
+        {
+            // A. Semantic version parsing & strict comparison (zero live network calls)
+            Version v;
+            Assert(UpdateChecker.TryParseSemanticVersion("v1.3.10", out v) && v == new Version(1, 3, 10, 0), "Parse v1.3.10");
+            Assert(UpdateChecker.TryParseSemanticVersion("1.3.2", out v) && v == new Version(1, 3, 2, 0), "Parse 1.3.2");
+            Assert(UpdateChecker.TryParseSemanticVersion("v1.3.2-rc1", out v) && v == new Version(1, 3, 2, 0), "Parse v1.3.2-rc1");
+            Assert(UpdateChecker.TryParseSemanticVersion("V2.0", out v) && v == new Version(2, 0, 0, 0), "Parse V2.0");
+            Assert(!UpdateChecker.TryParseSemanticVersion("", out v), "Reject empty version");
+            Assert(!UpdateChecker.TryParseSemanticVersion("not-a-version", out v), "Reject non-numeric version");
+
+            Version cur = new Version(1, 3, 2, 0);
+            Assert(UpdateChecker.IsNewerVersion(new Version(1, 3, 10, 0), cur), "1.3.10 > 1.3.2");
+            Assert(!UpdateChecker.IsNewerVersion(new Version(1, 3, 1, 0), cur), "1.3.1 must not be newer than 1.3.2");
+            Assert(!UpdateChecker.IsNewerVersion(new Version(1, 3, 2, 0), cur), "1.3.2 == 1.3.2 must not be newer");
+
+            // B. Top-level JSON extraction ignores nested/body spoofed keys
+            string fakeUpdateJson =
+                "{\"body\":\"fake \\\"tag_name\\\": \\\"v9.9.9\\\"\",\"author\":{\"tag_name\":\"v8.8.8\"}," +
+                "\"tag_name\":\"v1.3.10\",\"html_url\":\"https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/v1.3.10\"}";
+            UpdateCheckResult newerRes = UpdateChecker.ParseLatestReleaseResponse(fakeUpdateJson, cur);
+            Assert(newerRes.Success && newerRes.UpdateAvailable, "1.3.10 JSON must report update available");
+            Assert(newerRes.LatestVersionText == "1.3.10" && newerRes.CurrentVersionText == "1.3.2", "Version texts mismatch");
+            Assert(newerRes.ReleaseUrl == "https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/v1.3.10", "Trusted tag URL preserved");
+
+            string olderJson = "{\"tag_name\":\"v1.3.1\",\"html_url\":\"https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/v1.3.1\"}";
+            UpdateCheckResult olderRes = UpdateChecker.ParseLatestReleaseResponse(olderJson, cur);
+            Assert(olderRes.Success && !olderRes.UpdateAvailable, "1.3.1 against 1.3.2 must report up to date");
+
+            string sameRcJson = "{\"tag_name\":\"v1.3.2-rc1\",\"html_url\":\"https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/v1.3.2-rc1\"}";
+            UpdateCheckResult sameRcRes = UpdateChecker.ParseLatestReleaseResponse(sameRcJson, cur);
+            Assert(sameRcRes.Success && !sameRcRes.UpdateAvailable, "v1.3.2-rc1 against 1.3.2 must not report newer");
+
+            // C. Hard URL allowlist rejects non-GitHub, wrong-repo, file://, traversal, and whitespace URLs
+            string evilJson = "{\"tag_name\":\"v1.4.0\",\"html_url\":\"https://evil.example/download.exe\"}";
+            UpdateCheckResult evilRes = UpdateChecker.ParseLatestReleaseResponse(evilJson, cur);
+            Assert(evilRes.Success && evilRes.UpdateAvailable, "Evil URL test should still parse tag");
+            Assert(evilRes.ReleaseUrl == UpdateChecker.OfficialReleasesUrl, "Non-GitHub html_url MUST fall back to official releases URL");
+
+            Assert(UpdateChecker.ResolveSafeReleaseUrl("https://github.com/other/repo/releases/tag/v9.9.9") == UpdateChecker.OfficialReleasesUrl, "Reject other repo");
+            Assert(UpdateChecker.ResolveSafeReleaseUrl("file:///C:/Windows/System32/cmd.exe") == UpdateChecker.OfficialReleasesUrl, "Reject file:// URL");
+            Assert(UpdateChecker.ResolveSafeReleaseUrl("https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/v1.4.0?redir=evil") == UpdateChecker.OfficialReleasesUrl, "Reject query params");
+            Assert(UpdateChecker.ResolveSafeReleaseUrl("https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/v1.4.0 bad") == UpdateChecker.OfficialReleasesUrl, "Reject whitespace");
+            Assert(UpdateChecker.ResolveSafeReleaseUrl("https://github.com/abdull935/xiaomi-gpro27i-local-dimming/releases/tag/../../other") == UpdateChecker.OfficialReleasesUrl, "Reject path traversal");
+        }
+
         private static int Main()
         {
-            Console.WriteLine("=== Xiaomi G Pro 27i SelfTests (v1.3.1 — AMD + NVIDIA + Intel IGCL + ACM/HDR) ===");
+            Console.WriteLine("=== Xiaomi G Pro 27i SelfTests (v1.3.2 — AMD + NVIDIA + Intel IGCL + ACM/HDR) ===");
             RunTest("1. Verified Wire Frame & Checksum Vectors (§1.1)", TestFrameVectors);
             RunTest("2. DdcCommandPolicy Allowlist & Write Mask Enforcement (§1.2/1.3)", TestCommandPolicy);
             RunTest("3. H1 Regression: Old Unbound Fails vs 100k Bound Reads = 0 Stale (§3.1)", TestH1Regression);
@@ -1566,6 +1736,8 @@ namespace XiaomiDimming
             RunTest("26. Intel Elevated Startup Scheduled Task XML Generation & Round-Trip", TestStartupTaskXmlGeneration);
             RunTest("27. Windows HDR Detector Win32 ABI Layouts & Separate SDR/HDR Enforce Memory", TestHdrDetectorAbiAndSeparateEnforceMemory);
             RunTest("28. Win11 ACM vs HDR Classification & OSD-Off HDR<->SDR Backlight Recovery", TestWin11AcmAndHdrSdrOsdOffRecovery);
+            RunTest("29. Stage 2 Rollback Safety, Atomic Config & Bounded Log Tail", TestStage2RollbackAndStability);
+            RunTest("30. UpdateChecker Offline JSON, SemVer & URL Allowlist Safety", TestUpdateCheckerOffline);
 
             Console.WriteLine("------------------------------------------------------------");
             Console.WriteLine("Result: {0} passed, {1} failed", passed, failed);

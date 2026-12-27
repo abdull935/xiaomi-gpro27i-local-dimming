@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import sys
 import threading
 from pathlib import Path
@@ -28,7 +29,7 @@ from .gui_core import (
     SingleInstanceLock,
     TrayController,
     TrayUiState,
-    copy_to_clipboard,
+    copy_to_clipboard_async,
     format_hotkey_guide,
     set_process_name,
 )
@@ -203,6 +204,11 @@ class _GtkMenuBundle:
         self.target_med_item.connect("toggled", self._make_target_handler(DimmingState.MEDIUM))
         settings_sub.append(self.target_med_item)
 
+        self.target_low_item = Gtk.CheckMenuItem(label="Toggle Target: Low")
+        self.target_low_item.set_draw_as_radio(True)
+        self.target_low_item.connect("toggled", self._make_target_handler(DimmingState.LOW))
+        settings_sub.append(self.target_low_item)
+
         settings_sub.append(Gtk.SeparatorMenuItem())
 
         self.enforce_item = Gtk.CheckMenuItem(label="Enforce Chosen Mode")
@@ -239,6 +245,13 @@ class _GtkMenuBundle:
                 return
             if widget.get_active():
                 self._controller.request_set_mode(mode)
+            else:
+                # Prevent clicking the already-active radio CheckMenuItem from unchecking itself (#35).
+                self._syncing = True
+                try:
+                    widget.set_active(True)
+                finally:
+                    self._syncing = False
         return _handler
 
     def _make_target_handler(self, target: DimmingState):
@@ -247,6 +260,12 @@ class _GtkMenuBundle:
                 return
             if widget.get_active():
                 self._controller.set_toggle_target(target)
+            else:
+                self._syncing = True
+                try:
+                    widget.set_active(True)
+                finally:
+                    self._syncing = False
         return _handler
 
     def _on_enforce_toggled(self, widget) -> None:
@@ -260,14 +279,20 @@ class _GtkMenuBundle:
         self._controller.set_autostart(bool(widget.get_active()))
 
     def _copy_text(self, text: str) -> None:
-        ok = copy_to_clipboard(text)
-        if not ok:
-            try:
-                cb = self._Gtk.Clipboard.get(self._Gdk.SELECTION_CLIPBOARD)
-                cb.set_text(text, -1)
-                cb.store()
-            except Exception:
-                pass
+        def _fallback(ok: bool) -> None:
+            if ok:
+                return
+            def _ui() -> bool:
+                try:
+                    cb = self._Gtk.Clipboard.get(self._Gdk.SELECTION_CLIPBOARD)
+                    cb.set_text(text, -1)
+                    cb.store()
+                except Exception:
+                    pass
+                return False
+            self._GLib.idle_add(_ui)
+
+        copy_to_clipboard_async(text, _fallback)
 
     def _on_copy_diagnostics(self) -> None:
         def _done(diag_text: str) -> None:
@@ -321,6 +346,7 @@ class _GtkMenuBundle:
 
             self.target_high_item.set_active(state.toggle_target == DimmingState.HIGH)
             self.target_med_item.set_active(state.toggle_target == DimmingState.MEDIUM)
+            self.target_low_item.set_active(state.toggle_target == DimmingState.LOW)
             self.enforce_item.set_active(state.enforce_mode)
             self.autostart_item.set_active(state.autostart_enabled)
             self.copy_diag_item.set_sensitive(not state.busy)
@@ -500,6 +526,7 @@ def _run_qt_tray_backend(
     class _Bridge(QtCore.QObject):
         state_sig = SignalCls(object)
         diag_sig = SignalCls(str)
+        clip_fallback_sig = SignalCls(str)
         quit_sig = SignalCls()
 
     bridge = _Bridge()
@@ -516,8 +543,14 @@ def _run_qt_tray_backend(
     toggle_act.triggered.connect(lambda: controller.request_toggle())
     menu.addSeparator()
 
+    ActionGroupCls = getattr(QtGui, "QActionGroup", None) or getattr(QtWidgets, "QActionGroup", None)
+    mode_group = ActionGroupCls(menu) if ActionGroupCls is not None else None
+    if mode_group is not None:
+        mode_group.setExclusive(True)
+
     mode_actions: Dict[DimmingState, object] = {}
     syncing = [False]
+    current_mode_box = [DimmingState.UNKNOWN]
     for mode, label in (
         (DimmingState.HIGH, "High"),
         (DimmingState.MEDIUM, "Medium"),
@@ -526,22 +559,42 @@ def _run_qt_tray_backend(
     ):
         act = menu.addAction(label)
         act.setCheckable(True)
-        act.triggered.connect(lambda _checked=False, m=mode: (not syncing[0]) and controller.request_set_mode(m))
+        if mode_group is not None:
+            mode_group.addAction(act)
+        act.triggered.connect(
+            lambda _checked=False, m=mode: (not syncing[0]) and (current_mode_box[0] != m) and controller.request_set_mode(m)
+        )
         mode_actions[mode] = act
 
     menu.addSeparator()
     settings_menu = menu.addMenu("Settings")
 
+    target_group = ActionGroupCls(settings_menu) if ActionGroupCls is not None else None
+    if target_group is not None:
+        target_group.setExclusive(True)
+
     tgt_high_act = settings_menu.addAction("Toggle Target: High")
     tgt_high_act.setCheckable(True)
+    if target_group is not None:
+        target_group.addAction(tgt_high_act)
     tgt_high_act.triggered.connect(
         lambda _checked=False: (not syncing[0]) and controller.set_toggle_target(DimmingState.HIGH)
     )
 
     tgt_med_act = settings_menu.addAction("Toggle Target: Medium")
     tgt_med_act.setCheckable(True)
+    if target_group is not None:
+        target_group.addAction(tgt_med_act)
     tgt_med_act.triggered.connect(
         lambda _checked=False: (not syncing[0]) and controller.set_toggle_target(DimmingState.MEDIUM)
+    )
+
+    tgt_low_act = settings_menu.addAction("Toggle Target: Low")
+    tgt_low_act.setCheckable(True)
+    if target_group is not None:
+        target_group.addAction(tgt_low_act)
+    tgt_low_act.triggered.connect(
+        lambda _checked=False: (not syncing[0]) and controller.set_toggle_target(DimmingState.LOW)
     )
 
     settings_menu.addSeparator()
@@ -563,12 +616,19 @@ def _run_qt_tray_backend(
 
     hotkey_act = settings_menu.addAction("How to Bind Global Hotkey...")
 
+    def _set_qt_clipboard(text: str) -> None:
+        try:
+            app.clipboard().setText(text)
+        except Exception:
+            pass
+
+    bridge.clip_fallback_sig.connect(_set_qt_clipboard)
+
     def _copy_qt(text: str) -> None:
-        if not copy_to_clipboard(text):
-            try:
-                app.clipboard().setText(text)
-            except Exception:
-                pass
+        copy_to_clipboard_async(
+            text,
+            lambda ok: (not ok) and bridge.clip_fallback_sig.emit(text),
+        )
 
     def _show_hotkey() -> None:
         cmd = _detect_cli_hint()
@@ -629,6 +689,7 @@ def _run_qt_tray_backend(
             return
         syncing[0] = True
         try:
+            current_mode_box[0] = state.current_mode
             tray.setIcon(icons.get(state.icon_kind, icons["off"]))
             tray.setToolTip(state.tooltip)
             header_act.setText(state.status_label)
@@ -639,6 +700,7 @@ def _run_qt_tray_backend(
                 act.setEnabled(not state.busy)
             tgt_high_act.setChecked(state.toggle_target == DimmingState.HIGH)
             tgt_med_act.setChecked(state.toggle_target == DimmingState.MEDIUM)
+            tgt_low_act.setChecked(state.toggle_target == DimmingState.LOW)
             enforce_act.setChecked(state.enforce_mode)
             autostart_act.setChecked(state.autostart_enabled)
             copy_diag_act.setEnabled(not state.busy)
@@ -650,10 +712,45 @@ def _run_qt_tray_backend(
     tray.show()
     controller.request_warm_status()
 
-    signal.signal(signal.SIGINT, lambda *_: _quit_safely())
-    signal.signal(signal.SIGTERM, lambda *_: _quit_safely())
+    # Attach background D-Bus wake monitor so Enforce Chosen Mode survives sleep/unlock on Qt (#27).
+    from .sni_dbus import start_background_dbus_wake_monitor
+    cleanup_wake = start_background_dbus_wake_monitor(controller)
 
-    return int(app.exec() if hasattr(app, "exec") else app.exec_())
+    # Zero-polling SIGINT/SIGTERM wakeup via socketpair + QSocketNotifier so Qt exits cleanly (#27).
+    sig_r, sig_w = socket.socketpair()
+    sig_r.setblocking(False)
+    sig_w.setblocking(False)
+    old_wakeup_fd = signal.set_wakeup_fd(sig_w.fileno(), warn_on_full_buffer=False)
+    notifier_type = getattr(QtCore.QSocketNotifier, "Read", None)
+    if notifier_type is None:
+        notifier_type = QtCore.QSocketNotifier.Type.Read
+    sig_notifier = QtCore.QSocketNotifier(sig_r.fileno(), notifier_type)
+
+    def _on_sig_ready(_fd=None) -> None:
+        try:
+            sig_r.recv(64)
+        except OSError:
+            pass
+        _quit_safely()
+
+    sig_notifier.activated.connect(_on_sig_ready)
+    signal.signal(signal.SIGINT, lambda *_: None)
+    signal.signal(signal.SIGTERM, lambda *_: None)
+
+    try:
+        return int(app.exec() if hasattr(app, "exec") else app.exec_())
+    finally:
+        sig_notifier.setEnabled(False)
+        try:
+            signal.set_wakeup_fd(old_wakeup_fd)
+        except Exception:
+            pass
+        for s in (sig_r, sig_w):
+            try:
+                s.close()
+            except OSError:
+                pass
+        cleanup_wake()
 
 
 # =========================================================================
@@ -713,10 +810,13 @@ def _run_gtk_window_fallback(controller: TrayController, icon_paths: Dict[str, P
     target_row.pack_start(Gtk.Label(label="Toggle Target:"), False, False, 0)
     rb_high = Gtk.RadioButton.new_with_label_from_widget(None, "High")
     rb_med = Gtk.RadioButton.new_with_label_from_widget(rb_high, "Medium")
+    rb_low = Gtk.RadioButton.new_with_label_from_widget(rb_high, "Low")
     rb_high.connect("toggled", lambda w: (not syncing[0]) and w.get_active() and controller.set_toggle_target(DimmingState.HIGH))
     rb_med.connect("toggled", lambda w: (not syncing[0]) and w.get_active() and controller.set_toggle_target(DimmingState.MEDIUM))
+    rb_low.connect("toggled", lambda w: (not syncing[0]) and w.get_active() and controller.set_toggle_target(DimmingState.LOW))
     target_row.pack_start(rb_high, False, False, 0)
     target_row.pack_start(rb_med, False, False, 0)
+    target_row.pack_start(rb_low, False, False, 0)
     vbox.pack_start(target_row, False, False, 0)
 
     enforce_chk = Gtk.CheckButton(label="Enforce Chosen Mode (re-apply after wake/resume)")
@@ -741,13 +841,20 @@ def _run_gtk_window_fallback(controller: TrayController, icon_paths: Dict[str, P
     vbox.pack_start(tip_lbl, False, False, 4)
 
     def _copy_text(text: str) -> None:
-        if not copy_to_clipboard(text):
-            try:
-                cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-                cb.set_text(text, -1)
-                cb.store()
-            except Exception:
-                pass
+        def _fallback(ok: bool) -> None:
+            if ok:
+                return
+            def _ui() -> bool:
+                try:
+                    cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+                    cb.set_text(text, -1)
+                    cb.store()
+                except Exception:
+                    pass
+                return False
+            GLib.idle_add(_ui)
+
+        copy_to_clipboard_async(text, _fallback)
 
     def _on_diag_click(_b) -> None:
         def _done(txt: str) -> None:
@@ -807,6 +914,7 @@ def _run_gtk_window_fallback(controller: TrayController, icon_paths: Dict[str, P
                     btn.set_label(f"● {m.value}" if state.current_mode == m else m.value)
                 rb_high.set_active(state.toggle_target == DimmingState.HIGH)
                 rb_med.set_active(state.toggle_target == DimmingState.MEDIUM)
+                rb_low.set_active(state.toggle_target == DimmingState.LOW)
                 enforce_chk.set_active(state.enforce_mode)
                 autostart_chk.set_active(state.autostart_enabled)
                 diag_btn.set_sensitive(not state.busy)
@@ -870,6 +978,10 @@ def _run_tk_window_fallback(controller: TrayController) -> int:
         t_row, text="Medium", variable=target_var, value="Medium",
         command=lambda: (not syncing[0]) and controller.set_toggle_target(DimmingState.MEDIUM),
     ).pack(side="left")
+    tk.Radiobutton(
+        t_row, text="Low", variable=target_var, value="Low",
+        command=lambda: (not syncing[0]) and controller.set_toggle_target(DimmingState.LOW),
+    ).pack(side="left")
 
     tk.Checkbutton(
         frame, text="Enforce Chosen Mode (re-apply after wake/resume)", variable=enforce_var,
@@ -885,9 +997,18 @@ def _run_tk_window_fallback(controller: TrayController) -> int:
     u_row.pack(fill="x", pady=(0, 8))
 
     def _copy_tk(text: str) -> None:
-        if not copy_to_clipboard(text):
-            root.clipboard_clear()
-            root.clipboard_append(text)
+        def _fallback(ok: bool) -> None:
+            if ok:
+                return
+            def _ui() -> None:
+                try:
+                    root.clipboard_clear()
+                    root.clipboard_append(text)
+                except Exception:
+                    pass
+            root.after(0, _ui)
+
+        copy_to_clipboard_async(text, _fallback)
 
     def _on_diag() -> None:
         def _done(txt: str) -> None:
@@ -947,7 +1068,12 @@ def _run_tk_window_fallback(controller: TrayController) -> int:
 
     controller.set_state_listener(_on_state)
     controller.request_warm_status()
-    root.mainloop()
+    from .sni_dbus import start_background_dbus_wake_monitor
+    cleanup_wake = start_background_dbus_wake_monitor(controller)
+    try:
+        root.mainloop()
+    finally:
+        cleanup_wake()
     return 0
 
 
