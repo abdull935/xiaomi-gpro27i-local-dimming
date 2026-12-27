@@ -231,6 +231,7 @@ namespace XiaomiDimming
         private bool pendingAllowEnforce = false;
         private bool pendingIsEnforceApply = false;
         private bool pendingStartedInHdr = false;
+        private bool pendingIsUnknownWakeRetry = false;
 
         private DimmingState currentState = DimmingState.Unknown;
         private string currentVendor = "";
@@ -239,6 +240,7 @@ namespace XiaomiDimming
         private OperationResult lastResult = null;
         private DimmingSnapshot lastSnapshot = null;
         private FirmwareGateResult lastGate = null;
+        private bool hasVerifiedGateThisSession = false;
         private DateTime lastRefreshUtc = DateTime.MinValue;
         private bool wasMonitorMissing = false;
         private bool startupRetryUsed = false;
@@ -262,6 +264,9 @@ namespace XiaomiDimming
 
         private bool hasTrimmedAfterWarmup = false;
         private System.Threading.Timer idleTrimTimer;
+        private System.Threading.Timer unknownWakeRetryTimer;
+        private int unknownWakeRetryGen = 0;
+        private int unknownWakeRetryScheduledGen = 0;
 
         private void ScheduleIdleTrim(int delayMs)
         {
@@ -281,6 +286,47 @@ namespace XiaomiDimming
         {
             if (!isDisposing && Interlocked.CompareExchange(ref busyFlag, 0, 0) == 0)
                 TrimWorkingSet();
+        }
+
+        private void CancelUnknownWakeRetry()
+        {
+            Interlocked.Increment(ref unknownWakeRetryGen);
+            if (unknownWakeRetryTimer != null)
+            {
+                try { unknownWakeRetryTimer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+            }
+        }
+
+        private void ScheduleUnknownWakeRetry()
+        {
+            if (isDisposing) return;
+            int gen = Interlocked.Increment(ref unknownWakeRetryGen);
+            Interlocked.Exchange(ref unknownWakeRetryScheduledGen, gen);
+            try
+            {
+                if (unknownWakeRetryTimer == null)
+                    unknownWakeRetryTimer = new System.Threading.Timer(OnUnknownWakeRetryTimerTick, null, 2000, Timeout.Infinite);
+                else
+                    unknownWakeRetryTimer.Change(2000, Timeout.Infinite);
+            }
+            catch { }
+        }
+
+        private void OnUnknownWakeRetryTimerTick(object state)
+        {
+            int expected = Interlocked.CompareExchange(ref unknownWakeRetryScheduledGen, 0, 0);
+            if (isDisposing || expected == 0 || Interlocked.CompareExchange(ref unknownWakeRetryGen, 0, 0) != expected)
+                return;
+            try
+            {
+                uiSync.Post(delegate(object _)
+                {
+                    if (isDisposing || Interlocked.CompareExchange(ref unknownWakeRetryGen, 0, 0) != expected)
+                        return;
+                    RunWorkerAsync(WorkerAction.Status, DimmingState.Unknown, true, false, false, lastKnownHdrState, true);
+                }, null);
+            }
+            catch { }
         }
         private bool lastKnownHdrState = false;
         private bool pendingPwmRecoveryOnSdr = false;
@@ -1204,23 +1250,26 @@ namespace XiaomiDimming
 
         private void TriggerRefresh(bool allowEnforceOnMismatch)
         {
-            RunWorkerAsync(WorkerAction.Status, DimmingState.Unknown, allowEnforceOnMismatch, false, false, lastKnownHdrState);
+            CancelUnknownWakeRetry();
+            RunWorkerAsync(WorkerAction.Status, DimmingState.Unknown, allowEnforceOnMismatch, false, false, lastKnownHdrState, false);
         }
 
         private void TriggerSilentRefresh()
         {
-            RunWorkerAsync(WorkerAction.Status, DimmingState.Unknown, false, true, false, lastKnownHdrState);
+            RunWorkerAsync(WorkerAction.Status, DimmingState.Unknown, false, true, false, lastKnownHdrState, false);
         }
 
         private void TriggerToggle()
         {
+            CancelUnknownWakeRetry();
             bool startedInHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
             lastKnownHdrState = startedInHdr;
-            RunWorkerAsync(WorkerAction.Toggle, settings.ToggleTarget, false, false, false, startedInHdr);
+            RunWorkerAsync(WorkerAction.Toggle, settings.ToggleTarget, false, false, false, startedInHdr, false);
         }
 
         private void OnExternalRefreshRequested()
         {
+            CancelUnknownWakeRetry();
             // Reload SDR/HDR Enforce targets saved by CLI writes before refreshing UI (#33).
             try
             {
@@ -1236,9 +1285,10 @@ namespace XiaomiDimming
 
         private void TriggerSetMode(DimmingState mode)
         {
+            CancelUnknownWakeRetry();
             bool startedInHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
             lastKnownHdrState = startedInHdr;
-            RunWorkerAsync(WorkerAction.SetMode, mode, false, false, false, startedInHdr);
+            RunWorkerAsync(WorkerAction.SetMode, mode, false, false, false, startedInHdr, false);
         }
 
         private void SignalWorkerIdleSafe()
@@ -1261,7 +1311,7 @@ namespace XiaomiDimming
 
         private void RunWorkerAsync(
             WorkerAction action, DimmingState targetMode, bool allowEnforceOnMismatch,
-            bool isSilent, bool isEnforceApply, bool startedInHdr)
+            bool isSilent, bool isEnforceApply, bool startedInHdr, bool isUnknownWakeRetry)
         {
             if (isDisposing) return;
 
@@ -1286,6 +1336,7 @@ namespace XiaomiDimming
                         pendingAllowEnforce = pendingAllowEnforce || allowEnforceOnMismatch;
                         pendingIsEnforceApply = isEnforceApply;
                         pendingStartedInHdr = startedInHdr;
+                        pendingIsUnknownWakeRetry = isUnknownWakeRetry;
                     }
                 }
                 return;
@@ -1324,7 +1375,7 @@ namespace XiaomiDimming
                         // concurrent worker overlap before state update & pending-queue drain (#20).
                         try
                         {
-                            uiSync.Post(_ => OnOperationCompleted(action, res, allowEnforceOnMismatch, isEnforceApply, startedInHdr), null);
+                            uiSync.Post(_ => OnOperationCompleted(action, res, allowEnforceOnMismatch, isEnforceApply, startedInHdr, isUnknownWakeRetry), null);
                         }
                         catch
                         {
@@ -1340,7 +1391,7 @@ namespace XiaomiDimming
 
         private void OnOperationCompleted(
             WorkerAction action, OperationResult res, bool allowEnforceOnMismatch,
-            bool isEnforceApply, bool startedInHdr)
+            bool isEnforceApply, bool startedInHdr, bool isUnknownWakeRetry)
         {
             // Release busyFlag on the UI thread before SyncUi() so the tray icon and status dot
             // immediately switch from blue ("busy") back to the actual monitor state.
@@ -1350,11 +1401,17 @@ namespace XiaomiDimming
                 return;
 
             lastResult = res;
-            if (res.GateResult != null) lastGate = res.GateResult;
+            if (res.GateResult != null)
+            {
+                lastGate = res.GateResult;
+                if (res.GateResult.Passed && !res.GateResult.UsedUnverifiedOverride)
+                    hasVerifiedGateThisSession = true;
+            }
             if (!string.IsNullOrEmpty(res.GpuVendor)) currentVendor = res.GpuVendor;
             if (!string.IsNullOrEmpty(res.Connector)) currentConnector = res.Connector;
 
             bool triggerOneShotEnforce = false;
+            bool scheduleUnknownWakeRetry = false;
             DimmingState enforceTargetMode = DimmingState.Unknown;
 
             if (res.Success)
@@ -1384,7 +1441,17 @@ namespace XiaomiDimming
                 {
                     bool hadPendingBrightnessResync = pendingBrightnessResyncOnHdrChange;
                     bool hadExitedHdrToSdr = pendingPwmRecoveryOnSdr;
-                    if (allowEnforceOnMismatch)
+                    bool hasPwmHandoff = XiaomiMonitorController.HasActivePwmHandoff();
+                    DimmingState desiredForRange = settings.GetDesiredMode(isHdr);
+
+                    bool deferringUnknownWake =
+                        (allowEnforceOnMismatch || monitorReappeared) &&
+                        res.State == DimmingState.Unknown &&
+                        !isUnknownWakeRetry &&
+                        ((settings.EnforceMode && desiredForRange != DimmingState.Unknown) ||
+                         (hasPwmHandoff && (hadExitedHdrToSdr || hadPendingBrightnessResync)));
+
+                    if (allowEnforceOnMismatch && !deferringUnknownWake)
                     {
                         if (!isHdr) pendingPwmRecoveryOnSdr = false;
                         pendingBrightnessResyncOnHdrChange = false;
@@ -1399,15 +1466,31 @@ namespace XiaomiDimming
                         !isHdr &&
                         res.State != DimmingState.Off &&
                         res.State != DimmingState.Unknown &&
-                        XiaomiMonitorController.HasActivePwmHandoff())
+                        hasPwmHandoff)
                     {
                         XiaomiMonitorController.ClearPwmHandoffIfNativeOsdOn();
                         XiaomiMonitorController.Log.Info(
                             "OSD-Off backlight handoff: cleared stale pwm_handoff.flag (monitor returned to SDR with native OSD LD On).");
                     }
 
-                    DimmingState desiredForRange = settings.GetDesiredMode(isHdr);
-                    if (settings.EnforceMode &&
+                    if (deferringUnknownWake)
+                    {
+                        // Monitor scaler is still mid-wake / mid-input-switch (e.g. HDMI -> DP with transient SC2E_79=0x25).
+                        // Do not write into a waking scaler; retry warm-status once after 2000ms.
+                        scheduleUnknownWakeRetry = true;
+                        XiaomiMonitorController.Log.Info(
+                            "Post-event warm-status measured Unknown (monitor waking/switching input); scheduling single 2000ms retry.");
+                    }
+                    else if ((allowEnforceOnMismatch || monitorReappeared) &&
+                             res.State == DimmingState.Unknown)
+                    {
+                        if (isUnknownWakeRetry)
+                        {
+                            XiaomiMonitorController.Log.Info(
+                                "Wake retry still measured Unknown; skipping automated Enforce write.");
+                        }
+                    }
+                    else if (settings.EnforceMode &&
                         (allowEnforceOnMismatch || monitorReappeared) &&
                         desiredForRange != DimmingState.Unknown &&
                         res.State != desiredForRange)
@@ -1424,7 +1507,7 @@ namespace XiaomiDimming
                              res.Snapshot != null &&
                              res.Snapshot.HasBacklightInfo &&
                              (res.Snapshot.BlModeGpio & 0x04) != 0 &&
-                             XiaomiMonitorController.HasActivePwmHandoff())
+                             hasPwmHandoff)
                     {
                         // Monitor exited HDR -> SDR with OSD LD = Off: firmware reset SC2E to Off but left
                         // RIU 0x042C bit 2 stuck at 1 (LD-SPI @ 100% HDR brightness). Restore Global-PWM once.
@@ -1437,7 +1520,7 @@ namespace XiaomiDimming
                              hadPendingBrightnessResync &&
                              res.State != DimmingState.Off &&
                              res.State != DimmingState.Unknown &&
-                             XiaomiMonitorController.HasActivePwmHandoff())
+                             hasPwmHandoff)
                     {
                         // Monitor stayed in LD-On across an HDR <-> SDR transition while in OSD-Off LD-SPI mode:
                         // re-sync SC2E_4B to the new SDR/HDR VCP 0x10 brightness (0 writes if already synced).
@@ -1493,7 +1576,7 @@ namespace XiaomiDimming
                 currentState = res.Snapshot != null ? res.Snapshot.State : DimmingState.Unknown;
                 SyncUi();
 
-                if (res.IsSafetyAbort && !safetyBalloonShownThisSession)
+                if (res.IsSafetyAbort && !safetyBalloonShownThisSession && !isEnforceApply && !hasVerifiedGateThisSession)
                 {
                     safetyBalloonShownThisSession = true;
                     trayIcon.ShowBalloonTip(
@@ -1504,12 +1587,13 @@ namespace XiaomiDimming
                 }
             }
 
-            // Drain any queued request (user input takes priority over one-shot enforce)
+            // Drain any queued request (user input takes priority over one-shot enforce / wake retry)
             WorkerAction nextAction = WorkerAction.Status;
             DimmingState nextTarget = DimmingState.Unknown;
             bool nextEnforce = false;
             bool nextIsEnforceApply = false;
             bool nextStartedInHdr = false;
+            bool nextIsUnknownWakeRetry = false;
             bool runNext = false;
 
             lock (pendingLock)
@@ -1522,22 +1606,28 @@ namespace XiaomiDimming
                     nextEnforce = pendingAllowEnforce;
                     nextIsEnforceApply = pendingIsEnforceApply;
                     nextStartedInHdr = pendingStartedInHdr;
+                    nextIsUnknownWakeRetry = pendingIsUnknownWakeRetry;
                     pendingAllowEnforce = false;
                     pendingIsEnforceApply = false;
                     pendingStartedInHdr = false;
+                    pendingIsUnknownWakeRetry = false;
                     runNext = true;
                 }
             }
 
             if (runNext)
             {
-                RunWorkerAsync(nextAction, nextTarget, nextEnforce, false, nextIsEnforceApply, nextStartedInHdr);
+                RunWorkerAsync(nextAction, nextTarget, nextEnforce, false, nextIsEnforceApply, nextStartedInHdr, nextIsUnknownWakeRetry);
+            }
+            else if (scheduleUnknownWakeRetry)
+            {
+                ScheduleUnknownWakeRetry();
             }
             else if (triggerOneShotEnforce && enforceTargetMode != DimmingState.Unknown)
             {
                 // allowEnforceOnMismatch = false prevents any possibility of a loop;
                 // isEnforceApply = true ensures automated enforcement never overwrites user SDR/HDR preferences.
-                RunWorkerAsync(WorkerAction.SetMode, enforceTargetMode, false, false, true, lastKnownHdrState);
+                RunWorkerAsync(WorkerAction.SetMode, enforceTargetMode, false, false, true, lastKnownHdrState, false);
             }
             else if (!menu.Visible)
             {
@@ -1663,6 +1753,7 @@ namespace XiaomiDimming
             if (exitRequested) return;
             exitRequested = true;
             isDisposing = true;
+            CancelUnknownWakeRetry();
 
             lock (pendingLock) { hasPending = false; }
 
@@ -1691,6 +1782,7 @@ namespace XiaomiDimming
         private void ScheduleEnforceRefresh(string reason, int delayMs)
         {
             if (isDisposing) return;
+            CancelUnknownWakeRetry();
             int gen = Interlocked.Increment(ref eventRefreshGen);
             Task.Run(() =>
             {
@@ -1729,6 +1821,7 @@ namespace XiaomiDimming
         private void HandleDisplaySettingsChangedOnUi()
         {
             if (isDisposing) return;
+            CancelUnknownWakeRetry();
             currentMenuFontPx = -1.0f;
             bool nowHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
             bool hdrChanged = (lastKnownHdrState != nowHdr);
@@ -1769,6 +1862,12 @@ namespace XiaomiDimming
             {
                 try { idleTrimTimer.Dispose(); } catch { }
                 idleTrimTimer = null;
+            }
+            CancelUnknownWakeRetry();
+            if (unknownWakeRetryTimer != null)
+            {
+                try { unknownWakeRetryTimer.Dispose(); } catch { }
+                unknownWakeRetryTimer = null;
             }
             MessageWindow.UnregisterHotKey(msgWindow.Handle, HOTKEY_ID);
             msgWindow.Dispose();
