@@ -162,6 +162,7 @@ namespace XiaomiDimming
         private const int HOTKEY_ID = 0x5844;
         private const int SAFE_EXIT_WAIT_MS = 7000;
         private const int LEFT_CLICK_DEBOUNCE_MS = 400;
+        private const int POPUP_REOPEN_GUARD_MS = 260;
         private const double MENU_REFRESH_STALE_SEC = 5.0;
         private const string RUN_REG_PATH = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RUN_VALUE_NAME = "XiaomiGPro27iDimming";
@@ -180,36 +181,8 @@ namespace XiaomiDimming
         private readonly SynchronizationContext uiSync;
         private readonly MessageWindow msgWindow;
         private readonly NotifyIcon trayIcon;
-        private readonly ContextMenuStrip menu;
-        private Font menuFont;
-        private float currentMenuFontPx = -1.0f;
-        private float currentMenuUiScale = 1.0f;
-
-        private readonly ToolStripMenuItem statusItem;
-        private readonly ToolStripMenuItem toggleItem;
-        private readonly ToolStripMenuItem highItem;
-        private readonly ToolStripMenuItem medItem;
-        private readonly ToolStripMenuItem lowItem;
-        private readonly ToolStripMenuItem offItem;
-        private readonly ToolStripMenuItem targetParent;
-        private readonly ToolStripMenuItem hotkeyParent;
-        private readonly ToolStripMenuItem leftClickParent;
-        private readonly ToolStripMenuItem targetHighItem;
-        private readonly ToolStripMenuItem targetMedItem;
-        private readonly ToolStripMenuItem targetLowItem;
-        private readonly ToolStripMenuItem leftClickToggleItem;
-        private readonly ToolStripMenuItem leftClickMenuItem;
-        private readonly ToolStripMenuItem enforceItem;
-        private readonly ToolStripMenuItem themeToggleItem;
-        private readonly ToolStripMenuItem notifyItem;
-        private readonly ToolStripMenuItem startupItem;
-        private readonly ToolStripMenuItem refreshItem;
-        private readonly ToolStripMenuItem copyDiagItem;
-        private readonly ToolStripMenuItem checkUpdatesItem;
-        private readonly ToolStripMenuItem customHotkeyItem;
-        private readonly ToolStripMenuItem restartAdminItem;
-        private readonly ToolStripMenuItem exitItem;
-        private readonly Dictionary<string, ToolStripMenuItem> hotkeyMenuItems = new Dictionary<string, ToolStripMenuItem>();
+        private ITrayPopupUi popupUi;
+        private long lastPopupDeactivateMs = -10000;
 
         private readonly Icon iconHigh;
         private readonly Icon iconMed;
@@ -247,6 +220,7 @@ namespace XiaomiDimming
         private bool startupRetryUsed = false;
         private bool safetyBalloonShownThisSession = false;
         private bool hotkeyConflict = false;
+
         [DllImport("kernel32.dll")]
         private static extern IntPtr GetCurrentProcess();
 
@@ -329,12 +303,12 @@ namespace XiaomiDimming
             }
             catch { }
         }
+
         private bool lastKnownHdrState = false;
         private bool pendingPwmRecoveryOnSdr = false;
         private bool pendingBrightnessResyncOnHdrChange = false;
         private bool intelNeedsAdmin = false;
         private bool cachedStartupEnabled = false;
-        private bool allowMenuCloseOnClick = false;
         private int busyFlag = 0;
         private int updateCheckInFlight = 0;
         private volatile bool silentBusy = false;
@@ -355,8 +329,6 @@ namespace XiaomiDimming
                 "Tray app starting (hotkey={0}, enforce={1}, left_click={2}, allow_unknown_firmware={3}).",
                 settings.HotkeyId, settings.EnforceMode, settings.LeftClick, settings.AllowUnknownFirmware));
 
-            menuFont = CreatePreferredUiFont(12.0f, FontStyle.Regular);
-
             // Crisp 64x64 anti-aliased tray icons matching the Linux GUI icon language
             iconHigh    = IconFactory.CreateStatusIcon(Color.FromArgb(38, 30, 18), Color.FromArgb(245, 166, 35), Color.FromArgb(255, 196, 61), true,  false);
             iconMed     = IconFactory.CreateStatusIcon(Color.FromArgb(38, 30, 18), Color.FromArgb(235, 155, 45), Color.FromArgb(248, 178, 56), true,  true);
@@ -364,130 +336,10 @@ namespace XiaomiDimming
             iconBusy    = IconFactory.CreateStatusIcon(Color.FromArgb(20, 34, 52), Color.FromArgb(56, 152, 255), Color.FromArgb(105, 188, 255), true, false);
             iconUnknown = IconFactory.CreateErrorIcon();
 
-            menu = new ContextMenuStrip
-            {
-                Font = menuFont,
-                ShowImageMargin = false,
-                ShowCheckMargin = false,
-                Padding = new Padding(4, 6, 4, 8)
-            };
-            menu.HandleCreated += delegate { NativeDwm.ApplyRoundedCorners(menu.Handle, ThemePalette.Resolve(settings.Theme).MenuBorder); };
-            menu.Opening += OnMenuOpening;
-            menu.Opened += delegate
-            {
-                var borderCol = ThemePalette.Resolve(settings.Theme).MenuBorder;
-                NativeDwm.ApplyRoundedCorners(menu.Handle, borderCol);
-                try { menu.BeginInvoke(new MethodInvoker(delegate { if (menu.IsHandleCreated) NativeDwm.ApplyRoundedCorners(menu.Handle, borderCol); })); }
-                catch { }
-            };
-            menu.Closing += OnMenuClosing;
-            menu.Closed += delegate { TrimWorkingSet(); };
-
-            statusItem = MakeMenuItem("Checking...", menuFont, false, null);
-            statusItem.Tag = "dot:busy";
-            restartAdminItem = MakeMenuItem("Restart as Administrator", menuFont, true, (s, e) => RestartAsAdministrator());
-            restartAdminItem.Tag = "shield";
-            restartAdminItem.Visible = false;
-            toggleItem = MakeMenuItem("Toggle (Off \u2194 High)", menuFont, true, (s, e) => TriggerToggle());
-            toggleItem.Tag = "toggle";
-
-            highItem = MakeRadioItem("High",   menuFont, (s, e) => TriggerSetMode(DimmingState.High));
-            medItem  = MakeRadioItem("Medium", menuFont, (s, e) => TriggerSetMode(DimmingState.Medium));
-            lowItem  = MakeRadioItem("Low",    menuFont, (s, e) => TriggerSetMode(DimmingState.Low));
-            offItem  = MakeRadioItem("Off",    menuFont, (s, e) => TriggerSetMode(DimmingState.Off));
-
-            targetParent   = MakeMenuItem("Toggle Target", menuFont, true, null);
-            targetHighItem = MakeRadioItem("Toggle Target: High",   menuFont, (s, e) => SetToggleTarget(DimmingState.High));
-            targetMedItem  = MakeRadioItem("Toggle Target: Medium", menuFont, (s, e) => SetToggleTarget(DimmingState.Medium));
-            targetLowItem  = MakeRadioItem("Toggle Target: Low",    menuFont, (s, e) => SetToggleTarget(DimmingState.Low));
-            targetParent.DropDownItems.AddRange(new ToolStripItem[] { targetHighItem, targetMedItem, targetLowItem });
-
-            leftClickParent = MakeMenuItem("Left-Click Action", menuFont, true, null);
-            leftClickToggleItem = MakeRadioItem("Toggle Local Dimming", menuFont, (s, e) => SetLeftClickAction(LeftClickAction.Toggle));
-            leftClickMenuItem   = MakeRadioItem("Open Menu",            menuFont, (s, e) => SetLeftClickAction(LeftClickAction.Menu));
-            leftClickParent.DropDownItems.AddRange(new ToolStripItem[] { leftClickToggleItem, leftClickMenuItem });
-
-            hotkeyParent = MakeMenuItem("Global Hotkey", menuFont, true, null);
-            foreach (var p in Presets)
-            {
-                var preset = p;
-                var mi = MakeRadioItem(preset.Label, menuFont, (s, e) => SelectHotkey(preset.Id));
-                hotkeyMenuItems[preset.Id] = mi;
-                hotkeyParent.DropDownItems.Add(mi);
-            }
-            hotkeyParent.DropDownItems.Add(MakeMenuSeparator());
-            customHotkeyItem = MakeRadioItem("Custom...", menuFont, (s, e) => OpenCustomHotkeyDialog());
-            hotkeyParent.DropDownItems.Add(customHotkeyItem);
-
-            enforceItem = MakeCheckItem("Enforce Chosen Mode", menuFont, (s, e) =>
-            {
-                settings.EnforceMode = !settings.EnforceMode;
-                bool isHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
-                if (settings.EnforceMode && currentState != DimmingState.Unknown)
-                    settings.SetDesiredMode(isHdr, currentState);
-                settings.Save();
-                XiaomiMonitorController.Log.Info(string.Format(
-                    "EnforceMode toggled to {0} (SDR={1}, HDR={2}, active={3}).",
-                    settings.EnforceMode, settings.DesiredModeSdr, settings.DesiredModeHdr, isHdr ? "HDR" : "SDR"));
-                SyncUi();
-            });
-
-            themeToggleItem = MakeMenuItem("Light Theme", menuFont, true, (s, e) => ToggleTheme());
-            themeToggleItem.Tag = "theme-light";
-
-            notifyItem = MakeCheckItem("Show Popups", menuFont, (s, e) =>
-            {
-                settings.ShowNotifications = !settings.ShowNotifications;
-                settings.Save();
-                SyncUi();
-            });
-
-            startupItem  = MakeCheckItem("Start with Windows", menuFont, (s, e) => ToggleStartup());
-            refreshItem  = MakeMenuItem("Refresh Status",     menuFont, true, (s, e) => TriggerRefresh(false));
-            refreshItem.Tag = "refresh";
-            copyDiagItem = MakeMenuItem("Copy Diagnostics",   menuFont, true, (s, e) => CopyDiagnosticsToClipboard());
-            copyDiagItem.Tag = "copy";
-            checkUpdatesItem = MakeMenuItem("Check for Updates...", menuFont, true, (s, e) => TriggerCheckForUpdates());
-            exitItem     = MakeMenuItem("Exit",               menuFont, true, (s, e) => RequestGracefulExit());
-            exitItem.Tag = "exit";
-            exitItem.Margin = new Padding(0, 0, 0, 1);
-
-            var settingsParent = MakeMenuItem("Settings", menuFont, true, null);
-            settingsParent.Tag = "settings";
-            settingsParent.DropDownItems.Add(targetParent);
-            settingsParent.DropDownItems.Add(hotkeyParent);
-            settingsParent.DropDownItems.Add(leftClickParent);
-            settingsParent.DropDownItems.Add(MakeMenuSeparator());
-            settingsParent.DropDownItems.Add(enforceItem);
-            settingsParent.DropDownItems.Add(themeToggleItem);
-            settingsParent.DropDownItems.Add(notifyItem);
-            settingsParent.DropDownItems.Add(startupItem);
-            settingsParent.DropDownItems.Add(MakeMenuSeparator());
-            settingsParent.DropDownItems.Add(refreshItem);
-            settingsParent.DropDownItems.Add(copyDiagItem);
-            settingsParent.DropDownItems.Add(checkUpdatesItem);
-
-            menu.Items.Add(statusItem);
-            menu.Items.Add(restartAdminItem);
-            menu.Items.Add(MakeMenuSeparator());
-            menu.Items.Add(toggleItem);
-            menu.Items.Add(MakeMenuSeparator());
-            menu.Items.Add(highItem);
-            menu.Items.Add(medItem);
-            menu.Items.Add(lowItem);
-            menu.Items.Add(offItem);
-            menu.Items.Add(MakeMenuSeparator());
-            menu.Items.Add(settingsParent);
-            menu.Items.Add(MakeMenuSeparator());
-            menu.Items.Add(exitItem);
-
-            AttachSubmenuHooks(menu);
-
             trayIcon = new NotifyIcon
             {
                 Icon = iconBusy,
                 Text = "Xiaomi G Pro 27i \u2014 Checking...",
-                ContextMenuStrip = menu,
                 Visible = true
             };
 
@@ -498,7 +350,6 @@ namespace XiaomiDimming
             msgWindow.ExternalRefreshRequested += OnExternalRefreshRequested;
             msgWindow.DisplayPoweredOn += OnDisplayPoweredOn;
 
-            ApplyMenuTheme();
             ApplyHotkey(settings.HotkeyId);
             SyncUi();
 
@@ -510,108 +361,157 @@ namespace XiaomiDimming
             TriggerRefresh(true);
         }
 
-        private static Font CreatePreferredUiFont(float sizePx, FontStyle style)
+        private UiActions BuildUiActions()
         {
-            // Prefer Windows 11 optical-size "Segoe UI Variable Text" when installed; cleanly falls back to "Segoe UI" on Windows 10.
-            // GraphicsUnit.Pixel makes the font 100% immune to WinForms' stale startup-DPI blowup when unplugging a 4K primary display.
-            try
+            var presetInfos = new HotkeyPresetInfo[Presets.Length];
+            for (int i = 0; i < Presets.Length; i++)
             {
-                var f = new Font("Segoe UI Variable Text", sizePx, style, GraphicsUnit.Pixel);
-                if (string.Equals(f.Name, "Segoe UI Variable Text", StringComparison.OrdinalIgnoreCase))
-                    return f;
-                f.Dispose();
+                string shortLbl = Presets[i].Id == "CtrlAltL" ? "Ctrl + Alt + L"
+                                : (Presets[i].Id == "CtrlAltD" ? "Ctrl + Alt + D" : Presets[i].Label);
+                presetInfos[i] = new HotkeyPresetInfo(Presets[i].Id, Presets[i].Label, shortLbl);
             }
-            catch { }
-            return new Font("Segoe UI", sizePx, style, GraphicsUnit.Pixel);
-        }
 
-        private static ToolStripMenuItem MakeMenuItem(string text, Font font, bool enabled, EventHandler onClick)
-        {
-            var mi = new ToolStripMenuItem(text)
+            return new UiActions
             {
-                Font = font,
-                Enabled = enabled,
-                Padding = new Padding(2, 2, 10, 2),
-                Margin = new Padding(0)
-            };
-            if (onClick != null) mi.Click += onClick;
-            return mi;
-        }
-
-        private static ToolStripMenuItem MakeRadioItem(string text, Font font, EventHandler onClick)
-        {
-            var mi = MakeMenuItem(text, font, true, onClick);
-            mi.Tag = "radio";
-            return mi;
-        }
-
-        private static ToolStripMenuItem MakeCheckItem(string text, Font font, EventHandler onClick)
-        {
-            var mi = MakeMenuItem(text, font, true, onClick);
-            mi.Tag = "check";
-            return mi;
-        }
-
-        private static ToolStripSeparator MakeMenuSeparator()
-        {
-            return new ToolStripSeparator
-            {
-                AutoSize = false,
-                Height = 5,
-                Margin = new Padding(0, 1, 0, 1)
+                HotkeyPresets = presetInfos,
+                SetMode = delegate(DimmingState mode) { TriggerSetMode(mode); },
+                Toggle = delegate { TriggerToggle(); },
+                SetToggleTarget = delegate(DimmingState target) { SetToggleTarget(target); },
+                SetLeftClick = delegate(LeftClickAction action) { SetLeftClickAction(action); },
+                SelectHotkey = delegate(string id) { SelectHotkey(id); },
+                OpenCustomHotkey = delegate { OpenCustomHotkeyDialog(); },
+                ToggleEnforce = delegate { ToggleEnforceMode(); },
+                SetEnforceTarget = delegate(bool isHdr, DimmingState mode) { SetEnforceTarget(isHdr, mode); },
+                ToggleTheme = delegate { ToggleTheme(); },
+                ToggleNotifications = delegate { ToggleNotifications(); },
+                ToggleStartup = delegate { ToggleStartup(); },
+                RefreshStatus = delegate { TriggerRefresh(false); },
+                CopyDiagnostics = delegate { CopyDiagnosticsToClipboard(); },
+                CheckForUpdates = delegate { TriggerCheckForUpdates(); },
+                RestartAsAdmin = delegate { RestartAsAdministrator(); },
+                ExitApp = delegate { RequestGracefulExit(); },
+                OnPopupClosed = delegate { OnPopupClosed(); }
             };
         }
 
-        private void OnMenuClosing(object sender, ToolStripDropDownClosingEventArgs e)
+        private UiSnapshot BuildUiSnapshot()
         {
-            // Keep the menu open when clicking items inside (e.g., Dark/Light Theme, modes, checkboxes),
-            // while still closing immediately when clicking anywhere outside, pressing Escape, or clicking Exit/Custom.
-            if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked && !allowMenuCloseOnClick)
+            bool busy = (Interlocked.CompareExchange(ref busyFlag, 0, 0) != 0) && !silentBusy;
+            bool isCustomHotkey;
+            var preset = ResolveActiveHotkey(settings.HotkeyId, out isCustomHotkey);
+            string shortHk = preset.Id == "CtrlAltL" ? "Ctrl + Alt + L"
+                           : (preset.Id == "CtrlAltD" ? "Ctrl + Alt + D" : preset.Label);
+
+            FirmwareGateResult g = lastGate ?? XiaomiMonitorController.LastGateResult;
+            bool unverifiedOverride = (g != null && g.UsedUnverifiedOverride);
+            string fwName = (g != null && !string.IsNullOrEmpty(g.MatchedProfileName)) ? g.MatchedProfileName : "";
+            string panelId = (g != null && !string.IsNullOrEmpty(g.PanelId)) ? g.PanelId : "";
+
+            string colorModeLabel = WindowsHdrDetector.GetActiveColorModeLabel();
+            bool isHdr = string.Equals(colorModeLabel, "HDR", StringComparison.Ordinal);
+
+            return new UiSnapshot
             {
-                e.Cancel = true;
+                CurrentState = currentState,
+                IsBusy = busy,
+                Vendor = currentVendor ?? "",
+                Connector = currentConnector ?? "",
+                FirmwareProfile = fwName,
+                PanelId = panelId,
+                UnverifiedOverride = unverifiedOverride,
+                LastErrorShort = lastErrorShort ?? "",
+                IntelNeedsAdmin = intelNeedsAdmin && !IsProcessElevated(),
+                ColorModeLabel = colorModeLabel,
+                IsHdrActive = isHdr,
+                EnforceMode = settings.EnforceMode,
+                DesiredModeSdr = settings.DesiredModeSdr,
+                DesiredModeHdr = settings.DesiredModeHdr,
+                ToggleTarget = settings.ToggleTarget,
+                LeftClick = settings.LeftClick,
+                HotkeyId = preset.Id,
+                HotkeyShortLabel = shortHk,
+                HotkeyDisabled = (preset.Key == Keys.None),
+                HotkeyConflict = hotkeyConflict,
+                IsCustomHotkey = isCustomHotkey,
+                Theme = settings.Theme,
+                ShowNotifications = settings.ShowNotifications,
+                StartupEnabled = cachedStartupEnabled,
+                IsElevated = IsProcessElevated(),
+                AppVersionText = UpdateChecker.FormatVersion(UpdateChecker.GetCurrentAppVersion()),
+                RegisterSummary = lastSnapshot != null ? lastSnapshot.FormatRegisters() : ""
+            };
+        }
+
+        private void TogglePopupUi(Point anchorPt)
+        {
+            if (isDisposing) return;
+
+            if (popupUi != null && popupUi.IsPopupVisible)
+            {
+                popupUi.HidePopup();
+                return;
+            }
+
+            if (leftClickDebounceSw.ElapsedMilliseconds - lastPopupDeactivateMs < POPUP_REOPEN_GUARD_MS)
+                return;
+
+            if (popupUi == null)
+                popupUi = TrayUiFactory.Create(BuildUiActions());
+
+            OnPopupOpening();
+            popupUi.ShowAt(anchorPt, BuildUiSnapshot());
+        }
+
+        private void OnPopupOpening()
+        {
+            if (isDisposing) return;
+            bool stale = (DateTime.UtcNow - lastRefreshUtc).TotalSeconds > MENU_REFRESH_STALE_SEC;
+            bool busy = (Interlocked.CompareExchange(ref busyFlag, 0, 0) != 0) && !silentBusy;
+            if (stale && !busy)
+            {
+                TriggerSilentRefresh();
             }
         }
 
-        private void CloseMenuExplicitly()
+        private void OnPopupClosed()
         {
-            allowMenuCloseOnClick = true;
-            try { menu.Close(ToolStripDropDownCloseReason.CloseCalled); }
-            finally { allowMenuCloseOnClick = false; }
+            lastPopupDeactivateMs = leftClickDebounceSw.ElapsedMilliseconds;
+            TrimWorkingSet();
         }
 
-        private void AttachSubmenuHooks(ToolStrip strip)
+        private void ClosePopupExplicitly()
         {
-            foreach (ToolStripItem item in strip.Items)
-            {
-                var mi = item as ToolStripMenuItem;
-                if (mi != null && mi.HasDropDownItems)
-                {
-                    var parentItem = mi;
-                    var dd = mi.DropDown;
-                    parentItem.DropDownOpening += delegate
-                    {
-                        try
-                        {
-                            ToolStrip owner = parentItem.Owner;
-                            if (owner != null && owner.IsHandleCreated)
-                            {
-                                Rectangle ownerRect = owner.Bounds;
-                                Rectangle screenArea = Screen.FromRectangle(ownerRect).WorkingArea;
-                                int subWidth = Math.Max(dd.Width, Math.Max(dd.MinimumSize.Width, dd.PreferredSize.Width));
-                                // Keep nested submenus on the same monitor instead of spilling onto a display to the right
-                                parentItem.DropDownDirection = (ownerRect.Right + subWidth > screenArea.Right)
-                                    ? ToolStripDropDownDirection.Left
-                                    : ToolStripDropDownDirection.Right;
-                            }
-                        }
-                        catch { }
-                    };
-                    dd.HandleCreated += delegate { NativeDwm.ApplyRoundedCorners(dd.Handle, ThemePalette.Resolve(settings.Theme).MenuBorder); };
-                    dd.Opened += delegate { NativeDwm.ApplyRoundedCorners(dd.Handle, ThemePalette.Resolve(settings.Theme).MenuBorder); };
-                    dd.Closing += OnMenuClosing;
-                    AttachSubmenuHooks(dd);
-                }
-            }
+            if (popupUi != null && popupUi.IsPopupVisible)
+                popupUi.HidePopup();
+        }
+
+        private void ToggleEnforceMode()
+        {
+            settings.EnforceMode = !settings.EnforceMode;
+            bool isHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
+            if (settings.EnforceMode && currentState != DimmingState.Unknown)
+                settings.SetDesiredMode(isHdr, currentState);
+            settings.Save();
+            XiaomiMonitorController.Log.Info(string.Format(
+                "EnforceMode toggled to {0} (SDR={1}, HDR={2}, active={3}).",
+                settings.EnforceMode, settings.DesiredModeSdr, settings.DesiredModeHdr, isHdr ? "HDR" : "SDR"));
+            SyncUi();
+        }
+
+        private void SetEnforceTarget(bool isHdr, DimmingState mode)
+        {
+            settings.SetDesiredMode(isHdr, mode);
+            settings.Save();
+            XiaomiMonitorController.Log.Info(string.Format(
+                "Enforce target updated ({0}={1}).", isHdr ? "HDR" : "SDR", mode));
+            SyncUi();
+        }
+
+        private void ToggleNotifications()
+        {
+            settings.ShowNotifications = !settings.ShowNotifications;
+            settings.Save();
+            SyncUi();
         }
 
         private static bool TryParseCustomHotkey(string id, out uint mods, out Keys key, out string label)
@@ -689,7 +589,7 @@ namespace XiaomiDimming
 
         private void RestartAsAdministrator()
         {
-            CloseMenuExplicitly();
+            ClosePopupExplicitly();
             try
             {
                 var psi = new ProcessStartInfo
@@ -774,157 +674,24 @@ namespace XiaomiDimming
                 TriggerToggle();
                 return;
             }
+            if (e.Button == MouseButtons.Right)
+            {
+                TogglePopupUi(Cursor.Position);
+                return;
+            }
             if (e.Button == MouseButtons.Left)
             {
+                if (settings.LeftClick == LeftClickAction.Menu)
+                {
+                    TogglePopupUi(Cursor.Position);
+                    return;
+                }
+
                 long now = leftClickDebounceSw.ElapsedMilliseconds;
                 if (now - lastLeftClickMs < LEFT_CLICK_DEBOUNCE_MS)
                     return;
                 lastLeftClickMs = now;
-
-                if (settings.LeftClick == LeftClickAction.Menu)
-                {
-                    ShowTrayContextMenu();
-                }
-                else
-                {
-                    TriggerToggle();
-                }
-            }
-        }
-
-        private void ShowTrayContextMenu()
-        {
-            try
-            {
-                MethodInfo mi = typeof(NotifyIcon).GetMethod("ShowContextMenu", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (mi != null)
-                {
-                    mi.Invoke(trayIcon, null);
-                    return;
-                }
-            }
-            catch { }
-            menu.Show(Cursor.Position);
-        }
-
-        private void UpdateMenuScaleForCurrentScreen()
-        {
-            float targetFontPx, uiScale;
-            IntPtr hwnd = menu.IsHandleCreated ? menu.Handle : IntPtr.Zero;
-            DisplayDpiHelper.GetMenuMetricsForPoint(Cursor.Position, hwnd, out targetFontPx, out uiScale);
-            if (Math.Abs(targetFontPx - currentMenuFontPx) < 0.15f && Math.Abs(uiScale - currentMenuUiScale) < 0.02f)
-            {
-                LayoutMenuRecursive(menu, menuFont, currentMenuUiScale);
-                return;
-            }
-
-            currentMenuFontPx = targetFontPx;
-            currentMenuUiScale = uiScale;
-
-            var oldMenuFont = menuFont;
-            menuFont = CreatePreferredUiFont(targetFontPx, FontStyle.Regular);
-
-            int padL = (int)Math.Round(2.0f * uiScale);
-            int padV = (int)Math.Round(2.0f * uiScale);
-            int padR = (int)Math.Round(10.0f * uiScale);
-            int sepH = (int)Math.Round(5.0f * uiScale);
-            int sepM = Math.Max(1, (int)Math.Round(1.0f * uiScale));
-
-            menu.SuspendLayout();
-            try
-            {
-                ApplyFontRecursive(menu, menuFont, new Padding(padL, padV, padR, padV), sepH, sepM);
-                exitItem.Margin = new Padding(0, 0, 0, sepM);
-                ApplyMenuTheme();
-            }
-            finally
-            {
-                menu.ResumeLayout(true);
-            }
-            LayoutMenuRecursive(menu, menuFont, uiScale);
-
-            if (oldMenuFont != null) oldMenuFont.Dispose();
-        }
-
-        private static void ApplyFontRecursive(ToolStrip strip, Font font, Padding itemPad, int sepHeight, int sepMargin)
-        {
-            strip.Font = font;
-            foreach (ToolStripItem item in strip.Items)
-            {
-                var mi = item as ToolStripMenuItem;
-                if (mi != null)
-                {
-                    mi.Font = font;
-                    mi.Padding = itemPad;
-                    if (mi.HasDropDownItems)
-                        ApplyFontRecursive(mi.DropDown, font, itemPad, sepHeight, sepMargin);
-                }
-                else if (item is ToolStripSeparator)
-                {
-                    item.Height = sepHeight;
-                    item.Margin = new Padding(0, sepMargin, 0, sepMargin);
-                }
-            }
-        }
-
-        private static void LayoutMenuRecursive(ToolStrip strip, Font font, float uiScale)
-        {
-            int leftGutter = (int)Math.Round(34.0f * uiScale);
-            int rightMargin = (int)Math.Round(22.0f * uiScale);
-            int shortcutGap = (int)Math.Round(22.0f * uiScale);
-            int arrowSpace = (int)Math.Round(18.0f * uiScale);
-            int maxW = (int)Math.Round(160.0f * uiScale);
-
-            foreach (ToolStripItem item in strip.Items)
-            {
-                var mi = item as ToolStripMenuItem;
-                if (mi == null || !mi.Available) continue;
-                int w = leftGutter + TextRenderer.MeasureText(mi.Text ?? "", font).Width + rightMargin;
-                if (!string.IsNullOrEmpty(mi.ShortcutKeyDisplayString))
-                    w += shortcutGap + TextRenderer.MeasureText(mi.ShortcutKeyDisplayString, font).Width;
-                else if (mi.HasDropDownItems)
-                    w += arrowSpace;
-                if (w > maxW) maxW = w;
-            }
-
-            int itemW = Math.Max(1, maxW - (int)Math.Round(8.0f * uiScale));
-            int itemH = Math.Max(
-                TextRenderer.MeasureText("Ag", font).Height + (int)Math.Round(8.0f * uiScale),
-                (int)Math.Round(24.0f * uiScale));
-            foreach (ToolStripItem item in strip.Items)
-            {
-                var mi = item as ToolStripMenuItem;
-                if (mi != null)
-                {
-                    mi.AutoSize = false;
-                    mi.Size = new Size(itemW, itemH);
-                }
-            }
-            strip.MinimumSize = new Size(maxW, 0);
-            strip.PerformLayout();
-            Size pref = strip.GetPreferredSize(Size.Empty);
-            strip.Size = new Size(Math.Max(pref.Width, maxW), pref.Height);
-            strip.PerformLayout();
-            foreach (ToolStripItem item in strip.Items)
-            {
-                var mi = item as ToolStripMenuItem;
-                if (mi != null && mi.HasDropDownItems)
-                    LayoutMenuRecursive(mi.DropDown, font, uiScale);
-            }
-        }
-
-        private void OnMenuOpening(object sender, System.ComponentModel.CancelEventArgs e)
-        {
-            if (isDisposing) return;
-            UpdateMenuScaleForCurrentScreen();
-            if (menu.IsHandleCreated)
-                NativeDwm.ApplyRoundedCorners(menu.Handle, ThemePalette.Resolve(settings.Theme).MenuBorder);
-
-            bool stale = (DateTime.UtcNow - lastRefreshUtc).TotalSeconds > MENU_REFRESH_STALE_SEC;
-            bool busy = (Interlocked.CompareExchange(ref busyFlag, 0, 0) != 0) && !silentBusy;
-            if (stale && !busy)
-            {
-                TriggerSilentRefresh();
+                TriggerToggle();
             }
         }
 
@@ -950,7 +717,7 @@ namespace XiaomiDimming
 
         private void OpenCustomHotkeyDialog()
         {
-            CloseMenuExplicitly();
+            ClosePopupExplicitly();
             bool isCustom;
             var current = ResolveActiveHotkey(settings.HotkeyId, out isCustom);
             string curLabel = current.Id == "CtrlAltL" ? "Ctrl + Alt + L"
@@ -982,57 +749,11 @@ namespace XiaomiDimming
             }
         }
 
-        private void ApplyMenuTheme()
-        {
-            var palette = ThemePalette.Resolve(settings.Theme);
-            var renderer = new ThemedMenuRenderer(palette, currentMenuUiScale);
-            ApplyRendererRecursive(menu, renderer, palette, currentMenuUiScale);
-        }
-
-        private static void ApplyRendererRecursive(ToolStrip strip, ThemedMenuRenderer renderer, ThemePalette palette, float uiScale)
-        {
-            strip.Renderer = renderer;
-            strip.BackColor = palette.MenuBg;
-            strip.ForeColor = palette.TextPrimary;
-            var dd = strip as ToolStripDropDownMenu;
-            if (dd != null)
-            {
-                dd.ShowImageMargin = false;
-                dd.ShowCheckMargin = false;
-                int pH = (int)Math.Round(4.0f * uiScale);
-                int pTop = (int)Math.Round(6.0f * uiScale);
-                int pBot = (int)Math.Round(8.0f * uiScale);
-                dd.Padding = new Padding(pH, pTop, pH, pBot);
-                if (dd.IsHandleCreated)
-                    NativeDwm.ApplyRoundedCorners(dd.Handle, palette.MenuBorder);
-            }
-            foreach (ToolStripItem item in strip.Items)
-            {
-                var mi = item as ToolStripMenuItem;
-                if (mi != null && mi.HasDropDownItems)
-                    ApplyRendererRecursive(mi.DropDown, renderer, palette, uiScale);
-            }
-        }
-
         private void ToggleTheme()
         {
             settings.Theme = (settings.Theme == ThemeMode.Dark) ? ThemeMode.Light : ThemeMode.Dark;
             settings.Save();
-            ApplyMenuTheme();
             SyncUi();
-            InvalidateMenuRecursive(menu);
-        }
-
-        private static void InvalidateMenuRecursive(ToolStrip strip)
-        {
-            strip.Invalidate(true);
-            strip.Update();
-            foreach (ToolStripItem item in strip.Items)
-            {
-                var mi = item as ToolStripMenuItem;
-                if (mi != null && mi.HasDropDownItems && mi.DropDown.Visible)
-                    InvalidateMenuRecursive(mi.DropDown);
-            }
         }
 
         private void SetToggleTarget(DimmingState target)
@@ -1255,7 +976,7 @@ namespace XiaomiDimming
         private void TriggerCheckForUpdates()
         {
             if (isDisposing) return;
-            CloseMenuExplicitly();
+            ClosePopupExplicitly();
 
             if (Interlocked.CompareExchange(ref updateCheckInFlight, 1, 0) != 0)
                 return;
@@ -1709,7 +1430,7 @@ namespace XiaomiDimming
                 // isEnforceApply = true ensures automated enforcement never overwrites user SDR/HDR preferences.
                 RunWorkerAsync(WorkerAction.SetMode, enforceTargetMode, false, false, true, lastKnownHdrState, false);
             }
-            else if (!menu.Visible)
+            else if (popupUi == null || !popupUi.IsPopupVisible)
             {
                 // Debounced idle trim so spamming global hotkeys without opening the menu
                 // still returns working set to ~1-2 MB once operations settle.
@@ -1739,74 +1460,11 @@ namespace XiaomiDimming
                 trayIcon.Icon = iconUnknown;
 
             string stateText = currentState == DimmingState.Unknown ? "UNKNOWN" : currentState.ToString().ToUpperInvariant();
-            string connText = string.IsNullOrEmpty(currentConnector) ? "" : (" \u00B7 " + currentConnector);
-            string vendorText = string.IsNullOrEmpty(currentVendor) ? "" : (" \u00B7 " + currentVendor);
-            string targetLabel = settings.ToggleTarget == DimmingState.Medium ? "Medium"
-                               : (settings.ToggleTarget == DimmingState.Low ? "Low" : "High");
-
             FirmwareGateResult g = lastGate ?? XiaomiMonitorController.LastGateResult;
             bool unverifiedOverride = (g != null && g.UsedUnverifiedOverride);
 
-            if (!string.IsNullOrEmpty(lastErrorShort))
-            {
-                statusItem.Text = "Error: " + lastErrorShort;
-                statusItem.Tag = "dot:error";
-            }
-            else if (busy)
-            {
-                statusItem.Text = stateText + connText + vendorText;
-                statusItem.Tag = "dot:busy";
-            }
-            else if (unverifiedOverride)
-            {
-                statusItem.Text = "\u26A0 Unverified \u00B7 " + stateText;
-                statusItem.Tag = currentState == DimmingState.Off ? "dot:off" : "dot:on";
-            }
-            else
-            {
-                statusItem.Text = stateText + connText + vendorText;
-                statusItem.Tag = (currentState == DimmingState.High || currentState == DimmingState.Medium || currentState == DimmingState.Low)
-                    ? "dot:on"
-                    : (currentState == DimmingState.Off ? "dot:off" : "dot:error");
-            }
-
-            restartAdminItem.Visible = intelNeedsAdmin && !IsProcessElevated();
-
             string shortHk = preset.Id == "CtrlAltL" ? "Ctrl + Alt + L"
                            : (preset.Id == "CtrlAltD" ? "Ctrl + Alt + D" : preset.Label);
-            toggleItem.Text = "Toggle (Off \u2194 " + targetLabel + ")";
-            toggleItem.ShortcutKeyDisplayString = preset.Key == Keys.None ? ""
-                : (hotkeyConflict ? ("[" + shortHk + " in use]") : shortHk);
-
-            highItem.Checked = (currentState == DimmingState.High);
-            medItem.Checked  = (currentState == DimmingState.Medium);
-            lowItem.Checked  = (currentState == DimmingState.Low);
-            offItem.Checked  = (currentState == DimmingState.Off);
-
-            targetHighItem.Checked = (settings.ToggleTarget != DimmingState.Medium && settings.ToggleTarget != DimmingState.Low);
-            targetMedItem.Checked  = (settings.ToggleTarget == DimmingState.Medium);
-            targetLowItem.Checked  = (settings.ToggleTarget == DimmingState.Low);
-
-            leftClickToggleItem.Checked = (settings.LeftClick != LeftClickAction.Menu);
-            leftClickMenuItem.Checked   = (settings.LeftClick == LeftClickAction.Menu);
-
-            foreach (var kv in hotkeyMenuItems)
-                kv.Value.Checked = !isCustomHotkey && string.Equals(kv.Key, preset.Id, StringComparison.OrdinalIgnoreCase);
-
-            customHotkeyItem.Checked = isCustomHotkey;
-            customHotkeyItem.Text = isCustomHotkey ? ("Custom (" + shortHk + ")...") : "Custom...";
-
-            enforceItem.Checked = settings.EnforceMode;
-
-            themeToggleItem.Text = (settings.Theme == ThemeMode.Dark)
-                ? "Light Theme"
-                : "Dark Theme";
-            themeToggleItem.Tag = (settings.Theme == ThemeMode.Dark)
-                ? "theme-light"
-                : "theme-dark";
-
-            notifyItem.Checked = settings.ShowNotifications;
-            startupItem.Checked = cachedStartupEnabled;
 
             string tip;
             if (!string.IsNullOrEmpty(lastErrorShort))
@@ -1820,16 +1478,16 @@ namespace XiaomiDimming
             }
             if (tip.Length > 63) tip = tip.Substring(0, 63);
             trayIcon.Text = tip;
-            if (menu.Visible)
+
+            if (popupUi != null && popupUi.IsPopupVisible)
             {
-                LayoutMenuRecursive(menu, menuFont, currentMenuUiScale);
-                InvalidateMenuRecursive(menu);
+                popupUi.UpdateState(BuildUiSnapshot());
             }
         }
 
         private void RequestGracefulExit()
         {
-            CloseMenuExplicitly();
+            ClosePopupExplicitly();
             if (exitRequested) return;
             exitRequested = true;
             isDisposing = true;
@@ -1837,17 +1495,8 @@ namespace XiaomiDimming
 
             lock (pendingLock) { hasPending = false; }
 
-            toggleItem.Enabled = false;
-            highItem.Enabled = false;
-            medItem.Enabled = false;
-            lowItem.Enabled = false;
-            offItem.Enabled = false;
-            refreshItem.Enabled = false;
-            exitItem.Enabled = false;
-
             if (!workerIdleEvent.IsSet)
             {
-                statusItem.Text = "Finishing current operation...";
                 trayIcon.Text = "Xiaomi G Pro 27i: Finishing...";
                 XiaomiMonitorController.Log.Info("Exit requested while operation in flight; waiting up to " + SAFE_EXIT_WAIT_MS + "ms.");
 
@@ -1902,7 +1551,7 @@ namespace XiaomiDimming
         {
             if (isDisposing) return;
             CancelUnknownWakeRetry();
-            currentMenuFontPx = -1.0f;
+            if (popupUi != null) popupUi.InvalidateDpiMetrics();
             bool nowHdr = WindowsHdrDetector.IsHdrActiveOnSupportedMonitor();
             bool hdrChanged = (lastKnownHdrState != nowHdr);
             bool exitedHdrToSdr = lastKnownHdrState && !nowHdr;
@@ -1953,8 +1602,11 @@ namespace XiaomiDimming
             msgWindow.Dispose();
             trayIcon.Visible = false;
             trayIcon.Dispose();
-            menu.Dispose();
-            menuFont.Dispose();
+            if (popupUi != null)
+            {
+                try { popupUi.Dispose(); } catch { }
+                popupUi = null;
+            }
             iconHigh.Dispose();
             iconMed.Dispose();
             iconOff.Dispose();
