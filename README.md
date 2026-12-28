@@ -14,12 +14,12 @@ This tool uses the monitor's MediaTek/MStar `CMD 0xCC` Table #1 DDC/CI scaler re
 
 ## Features
 
-- **Lightweight, Silent System-Tray Utility (Windows & Linux)** — Lives quietly in your system tray (~1–2 MB idle RAM on Windows, 0% idle CPU) with crisp 64×64 icons, Dark/Light themes, 4K & multi-monitor DPI scaling, and settings tucked cleanly under **Settings ▸**. Never opens a window on boot, never steals focus from fullscreen games, and keeps routine notifications off by default.
+- **Lightweight, Silent System-Tray Utility (Windows & Linux)** — Lives quietly in your system tray (~1–2 MB idle RAM on Windows, 0% idle CPU) with crisp 64×64 icons, Dark/Light themes, 4K & multi-monitor DPI scaling, and settings tucked cleanly under **Preferences & Hotkey** on Windows (**Settings ▸** on Linux). Never opens a window on boot, never steals focus from fullscreen games, and keeps routine notifications off by default.
 - **All Major GPUs on Windows & Linux** — Hardware-verified on **AMD**, **NVIDIA**, and **Intel** (Windows `atiadlxx.dll` / `nvapi64.dll` / `ControlLib.dll` and Linux `/dev/i2c-*` `I2C_RDWR`).
 - **Fast, Glitch-Free Switching** — Pre-warms the read-only firmware gate silently on launch/wake and uses staged, verified register ordering so switching works smoothly whether monitor OSD Local Dimming is **On or Off** (no blinding brightness bug and no dark-flash glitches).
-- **Separate SDR & HDR Memory for Enforce Mode (Windows & Linux)** — Enable **Settings ▸ Enforce Chosen Mode** and the app remembers your preferred mode **independently for SDR and HDR** (zero extra checkboxes). Switching between SDR and HDR automatically applies your saved mode for each range, and leaving Enforce Mode **off** sends **zero background DDC/CI traffic** on fullscreen game launches.
-- **Custom Global Hotkey Recorder (Windows)** — Default `Ctrl + Alt + F11`, plus presets and a live **Settings ▸ Global Hotkey ▸ Custom...** recorder supporting any `Ctrl/Alt/Shift + key` or `F1–F24` combo with real-time Windows conflict detection.
-- **Zero-`pip` Linux CLI & Native Tray GUI** — Ships two standalone executable bundles: **`xiaomi-dimming-linux`** (~25 KB pure Python 3 stdlib CLI) and **`xiaomi-dimming-linux-gui`** (~47 KB native D-Bus `StatusNotifierItem` tray GUI at ~20 MB RAM / 0% idle CPU, with automatic fallback for GNOME, KDE, XFCE, Waybar, Hyprland, and X11). See [linux/README.md](linux/README.md) for Linux setup details.
+- **Separate SDR & HDR Memory for Enforce Mode (Windows & Linux)** — Enable **Enforce Mode** on the tray sheet (**Settings ▸ Enforce Chosen Mode** on Linux) and the app remembers your preferred mode **independently for SDR and HDR**. Switching between SDR and HDR automatically applies your saved mode for each range, and leaving Enforce Mode **off** sends **zero background DDC/CI traffic** on fullscreen game launches.
+- **Custom Global Hotkey Recorder (Windows)** — Default `Ctrl + Alt + F11`, plus presets and a live **Preferences & Hotkey ▸ Global Hotkey ▸ Custom** recorder supporting any `Ctrl/Alt/Shift + key` or `F1–F24` combo with real-time Windows conflict detection.
+- **Zero-`pip` Linux CLI & Native Tray GUI** — Ships two standalone executable bundles: **`xiaomi-dimming-linux`** (~28 KB pure Python 3 stdlib CLI) and **`xiaomi-dimming-linux-gui`** (~63 KB native D-Bus `StatusNotifierItem` tray GUI at ~20 MB RAM / 0% idle CPU, with automatic fallback for GNOME, KDE, XFCE, Waybar, Hyprland, and X11). See [linux/README.md](linux/README.md) for Linux setup details.
 - **Zero EEPROM Wear** — Talks exclusively to volatile hardware registers (`SC2E` + `RIU 0x042C` bit 2), never touches flash/EEPROM, never locks the OSD, and preserves your Brightness setting.
 
 ---
@@ -32,15 +32,15 @@ This tool uses the monitor's MediaTek/MStar `CMD 0xCC` Table #1 DDC/CI scaler re
    - **Amber sunburst** = Local Dimming **ON** (`High` / `Medium` / `Low`)
    - **Gray slashed circle** = Local Dimming **OFF**
    - **Blue sunburst** = Communicating with monitor
-   - **Red `!` badge** = Error (hover or right-click to see the exact reason, or click **Copy Diagnostics**)
+   - **Red `!` badge** = Error (hover or right-click to see the exact reason, or click **Copy Diag**)
 3. Press **`Ctrl + Alt + F11`** (or **left-click** the tray icon) to toggle **Off ↔ High**.
-4. Right-click the tray icon to choose **High / Medium / Low / Off**, or open **Settings ▸** to configure **Toggle Target** (`High` / `Medium` / `Low`), **Global Hotkey**, **Left-Click Action**, **Enforce Chosen Mode**, **Light / Dark Theme**, **Start with Windows**, **Copy Diagnostics**, or **Check for Updates...**.
+4. Right-click the tray icon to open the popover sheet: pick **Off / Low / Med / High**, toggle **Enforce Mode** (with direct **SDR** / **HDR** targets), click **Copy Diag**, or open **Preferences & Hotkey** to configure **Toggle Target** (`Low` / `Med` / `High`), **Left-Click** (`Toggle` / `Sheet`), **Global Hotkey**, **Light Appearance**, **Show Notifications**, **Start with Windows**, and **Check for Updates**.
 
 > [!TIP]
-> **Recommended setup:** Due to a limitation in the monitor's firmware (brightness controls don't update live while Local Dimming is forced on from OSD-Off), leave **Local Dimming = High** in your monitor's OSD, control it from this app, and turn **Settings ▸ Enforce Chosen Mode** on. That way SDR and HDR switch automatically and monitor brightness works live at all times.
+> **Recommended setup:** Due to a limitation in the monitor's firmware (brightness controls don't update live while Local Dimming is forced on from OSD-Off), leave **Local Dimming = High** in your monitor's OSD, control it from this app, and turn **Enforce Mode** on (**Settings ▸ Enforce Chosen Mode** on Linux). That way SDR and HDR switch automatically and monitor brightness works live at all times.
 
 > **Intel GPU users on Windows (short note):**
-> Intel's Windows graphics driver requires Administrator privileges for DDC/CI writes. Just double-click `XiaomiDimming.exe`, right-click the tray icon and click **Restart as Administrator** once, then tick **Settings ▸ Start with Windows** — the app copies itself to a protected `C:\Program Files\XiaomiDimming\XiaomiDimming.exe` location and registers an elevated logon task so it launches automatically on every reboot with **no UAC popups**. *(AMD, NVIDIA, and Linux users do not need Admin.)*
+> Intel's Windows graphics driver requires Administrator privileges for DDC/CI writes. Just double-click `XiaomiDimming.exe`, right-click the tray icon and click **Restart as Administrator** once, then enable **Preferences & Hotkey ▸ Start with Windows** — the app copies itself to a protected `C:\Program Files\XiaomiDimming\XiaomiDimming.exe` location and registers an elevated logon task so it launches automatically on every reboot with **no UAC popups**. *(AMD, NVIDIA, and Linux users do not need Admin.)*
 
 ### Linux (`xiaomi-dimming-linux-gui` & `xiaomi-dimming-linux`)
 Download either single-file bundle from [Releases](../../releases) (zero `pip` packages required):
@@ -63,7 +63,7 @@ See **[linux/README.md](linux/README.md)** for `/dev/i2c-*` udev permissions and
 > **Known firmware limitations:**
 > - **OSD menu text:** Because this utility writes volatile hardware registers directly (avoiding EEPROM wear), the monitor's on-screen menu text continues to show whatever power-on default was saved in the OSD while the Mini LED backlight switches in hardware.
 > - **OSD-Off brightness slider:** If monitor OSD Local Dimming is **Off** and you turn Local Dimming **On** via the app, adjusting the monitor's OSD brightness slider won't visibly take effect until you toggle Local Dimming **Off** and back **On**.
-> - **Firmware resets:** Restarting your PC, waking the monitor from idle standby, switching video inputs, or toggling Windows HDR (`Win + Alt + B`) may cause the monitor firmware to revert Local Dimming back to its saved OSD default. Enable **Settings ▸ Enforce Chosen Mode** (alongside **Start with Windows**) so the app automatically re-applies your saved SDR or HDR mode once after boot, wake, unlock, or HDR transitions.
+> - **Firmware resets:** Restarting your PC, waking the monitor from idle standby, switching video inputs, or toggling Windows HDR (`Win + Alt + B`) may cause the monitor firmware to revert Local Dimming back to its saved OSD default. Enable **Enforce Mode** (**Settings ▸ Enforce Chosen Mode** on Linux) alongside **Start with Windows** so the app automatically re-applies your saved SDR or HDR mode once after boot, wake, unlock, or HDR transitions.
 
 ---
 
@@ -107,7 +107,7 @@ You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (appe
 | **OS** | **Windows 10 / 11 (64-bit) & Linux** | Windows uses built-in .NET Framework 4.8; Linux uses Python 3 standard library (zero `pip` packages) |
 
 > **On another firmware (`1.0.0.6`, `1.0.0.8`+) or model?**
-> Run the 100% read-only `probe` command and paste the output into a [Firmware Probe Issue](../../issues/new?template=firmware-or-nvidia-probe.yml) so I can verify compatibility and add your firmware fingerprint:
+> Run the 100% read-only `probe` command and paste the output into a [Firmware Probe Issue](../../issues/new?template=firmware-or-nvidia-probe.yml) to verify compatibility and add the firmware fingerprint:
 > ```powershell
 > .\XiaomiDimming.exe probe | Out-Host
 > ```
@@ -118,7 +118,7 @@ You can also pass commands to `XiaomiDimming.exe` directly from PowerShell (appe
 
 This utility was **self-reviewed** (not externally audited); see **[SECURITY.md](SECURITY.md)** for the full threat model, non-bypassable command allowlist (`DdcCommandPolicy`), and what is never sent. Key points:
 
-- **Pure user-mode .NET 4.8 x64 binary (`asInvoker`) & stdlib Python 3 Linux bundles** — zero kernel drivers (no `WinRing0.sys`), zero process memory access/injection, zero `SetWindowsHookEx` hooks, zero screen overlays, zero background or automatic network traffic (only an optional manual **Check for Updates...** button on Windows that queries GitHub's latest release tag and opens the official Releases page if you choose).
+- **Pure user-mode .NET 4.8 x64 binary (`asInvoker`) & stdlib Python 3 Linux bundles** — zero kernel drivers (no `WinRing0.sys`), zero process memory access/injection, zero `SetWindowsHookEx` hooks, zero screen overlays, zero background or automatic network traffic (only an optional manual **Preferences & Hotkey ▸ Check for Updates** button on Windows that queries GitHub's latest release tag and opens the official Releases page if you choose).
 - **Anti-DLL Hijacking** — loads `atiadlxx.dll`, `nvapi64.dll`, and `ControlLib.dll` strictly from `C:\Windows\System32` via `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
 - **Transparent source & 63 automated safety tests** — dependency-free C# source in [`src/`](src/) (**30 Windows self-tests** in [`tests/`](tests/)) and Python source in [`linux/`](linux/) (**33 Linux unit tests** in [`linux/tests/`](linux/tests/)).
 

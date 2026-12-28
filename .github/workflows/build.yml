@@ -123,7 +123,7 @@ jobs:
           cat SHA256SUMS.txt
           {
             echo "> [!TIP]"
-            echo "> **Recommended Setup:** Due to a limitation in the monitor's firmware (brightness controls don't update live while Local Dimming is forced on from OSD-Off), leave **Local Dimming = High** in your monitor's OSD, control it from this app, and turn **Settings ▸ Enforce Chosen Mode** on. That way SDR and HDR switch automatically and monitor brightness works live at all times."
+            echo "> **Recommended Setup:** Due to a limitation in the monitor's firmware (brightness controls don't update live while Local Dimming is forced on from OSD-Off), leave **Local Dimming = High** in your monitor's OSD, control it from this app, and turn **Enforce Mode** on (**Settings ▸ Enforce Chosen Mode** on Linux). That way SDR and HDR switch automatically and monitor brightness works live at all times."
             echo ""
             echo "### SHA-256 Checksums"
             echo '```text'

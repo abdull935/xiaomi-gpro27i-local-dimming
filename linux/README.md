@@ -10,8 +10,8 @@ Works across **AMD (`amdgpu`)**, **NVIDIA (`nvidia`/`nouveau`)**, and **Intel (`
 
 | Release File | Best For | Dependencies |
 |---|---|---|
-| **`xiaomi-dimming-linux`** | Scripts, hotkeys, SteamOS, Wayland/headless | Python 3 standard library only (~25 KB) |
-| **`xiaomi-dimming-linux-gui`** | Silent system-tray icon & menu (KDE, GNOME, Ubuntu, Mint, Arch, XFCE, Waybar) + CLI passthrough | Python 3 + distro-bundled GTK3/AppIndicator or Qt/Tkinter (~47 KB, zero `pip` packages) |
+| **`xiaomi-dimming-linux`** | Scripts, hotkeys, SteamOS, Wayland/headless | Python 3 standard library only (~28 KB) |
+| **`xiaomi-dimming-linux-gui`** | Silent system-tray icon & menu (KDE, GNOME, Ubuntu, Mint, Arch, XFCE, Waybar) + CLI passthrough | Python 3 + distro-bundled GTK3/AppIndicator or Qt/Tkinter (~63 KB, zero `pip` packages) |
 
 ---
 
@@ -89,6 +89,9 @@ Optional config file (`~/.config/xiaomi-dimming/config.txt`, shared by CLI and T
 ```ini
 target=high
 allow_unknown_firmware=false
+enforce_mode=false
+desired_mode_sdr=off
+desired_mode_hdr=unknown
 ```
 
 | Exit Code | Meaning |

@@ -12,8 +12,8 @@ All notable changes to this project will be documented in this file.
 - **Official Redmi G Pro 27 CN (`XMIB015`) firmware `1.0.12` support (Issue #8):** Verified byte-for-byte compatibility with `1.0.19` and updated the verified profile label to `Redmi G Pro 27 1.0.12 / 1.0.19` across Windows, Linux, diagnostics, and docs.
 - **Cleaner HDMI -> DisplayPort wake & input switching (Windows):** Suppressed false-alarm "Firmware not verified" Safety Notice popups during automated background Enforce retries on already-verified monitors, and added a single-shot cancelable 2-second retry when post-wake status catches the monitor mid-input-switch (`State=Unknown`) instead of writing into a waking scaler.
 - **Windows tray polish & stability:**
-  - Added **Toggle Target: Low** alongside High and Medium (`Settings ▸ Toggle Target ▸`), matching Linux.
-  - Added on-demand **Settings ▸ Check for Updates...** (strictly manual — zero automatic or background network requests, hard-pinned to official GitHub Releases).
+  - Added **Toggle Target: Low** alongside High and Medium (`Preferences ▸ Toggle Target`), matching Linux.
+  - Added on-demand **Preferences ▸ Check for Updates** (strictly manual — zero automatic or background network requests, hard-pinned to official GitHub Releases).
   - Fixed rollback bit-preservation, atomic config saves, bounded diagnostics tail reads, non-blocking graceful exit, reusable idle-trim timer, CLI-to-Enforce target syncing, and Enforce-OFF SDR -> HDR brightness resync.
 - **Linux Wayland HDR, lifecycle & tray fixes:**
   - Fixed KDE Plasma 6.3+ Wayland HDR detection (`wp_color_manager_v1` luminance headroom + `kde_output_device_v2` fallback without dual binding), thread-safe Wayland state, and NVIDIA connector matching.

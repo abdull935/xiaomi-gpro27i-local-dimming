@@ -1,12 +1,12 @@
-name: Firmware or NVIDIA Probe Report
-description: Share read-only XiaomiDimming.exe probe output for another firmware version (1.0.0.6, 1.0.0.8+) or an NVIDIA GPU
+name: Firmware or Model Probe Report
+description: Share read-only probe output for an unverified firmware version (e.g., 1.0.0.6, 1.0.0.8+) or monitor revision
 title: "[Probe] "
 labels: ["hardware-probe"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping expand compatibility! `.\XiaomiDimming.exe probe | Out-Host` is **100% read-only** and never writes to your monitor.
+        Thanks for helping expand compatibility! `.\XiaomiDimming.exe probe | Out-Host` (Windows) and `./xiaomi-dimming-linux probe` (Linux) are **100% read-only** and never write to your monitor.
   - type: input
     id: gpu
     attributes:
@@ -34,8 +34,8 @@ body:
   - type: textarea
     id: probe_output
     attributes:
-      label: Output of `.\XiaomiDimming.exe probe | Out-Host`
-      description: Paste the full output from running `.\XiaomiDimming.exe probe | Out-Host` in PowerShell.
+      label: Output of `probe` command
+      description: Paste the full output from `.\XiaomiDimming.exe probe | Out-Host` (PowerShell) or `./xiaomi-dimming-linux probe` (Linux).
       render: text
     validations:
       required: true
